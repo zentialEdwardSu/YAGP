@@ -1,0 +1,6 @@
+version: 1
+name: Desktop
+members:
+  - media: main.gif
+    script: desktop.lua
+    topmost: true

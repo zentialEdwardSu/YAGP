@@ -15,22 +15,44 @@
 /* Sandbox limits. Everything runs on the UI thread, so a runaway script must
  * fail fast instead of freezing every overlay. */
 #define SCRIPT_MEM_LIMIT (4u * 1024u * 1024u)
-#define SCRIPT_HOOK_STEP 1000          /* Instructions between hook calls. */
-#define SCRIPT_HOOK_BUDGET 10000       /* Hook calls per entry: ~10M instructions. */
+#define SCRIPT_HOOK_STEP 1000 /* Instructions between hook calls. */
+#define SCRIPT_HOOK_BUDGET 10000 /* Hook calls per entry: ~10M instructions. */
 #define SCRIPT_MAX_TIMERS 64
-#define SCRIPT_MAX_HANDLERS 64         /* yagp.on subscriptions alive at once. */
+#define SCRIPT_MAX_HANDLERS 64 /* yagp.on subscriptions alive at once. */
+#define SCRIPT_HANDLER_SLOTS (SCRIPT_MAX_HANDLERS * 2)
 /* yagp.log / print throttling, per script. */
-#define SCRIPT_LOG_MAX 1024            /* Bytes kept from one log call. */
-#define SCRIPT_LOG_PER_SEC 100         /* Lines accepted per 1 s window. */
+#define SCRIPT_LOG_MAX 1024 /* Bytes kept from one log call. */
+#define SCRIPT_LOG_PER_SEC 100 /* Lines accepted per 1 s window. */
 #define SCRIPT_LOG_WINDOW 1.0
 /* yagp.notify throttling. */
 #define SCRIPT_NOTIFY_WINDOW 3.0
 
 /* yagp.after / yagp.every. The function lives in the registry (ref). */
 typedef struct Timer {
-    double due, period;      /* period 0 = one-shot. */
+    double due, period; /* period 0 = one-shot. */
     int id, ref;
 } Timer;
+
+/* C-side subscription record for yagp.on(). Keeping filter options and state
+ * in C lets high-frequency events (cursor, peer_moved) filter without touching
+ * the Lua stack or allocating tables. */
+typedef struct ScriptHandler {
+    int id;
+    int ev;
+    int fn_ref; /* Registry ref to Lua callback, or LUA_NOREF. */
+    int frames_ref; /* Registry ref to 0-based frame set table, or LUA_NOREF. */
+    double min_move;
+    double radius;
+    double rate;
+    double last_time;
+    double last_x, last_y;
+    bool has_last_xy;
+    bool near_known;
+    bool near_state;
+    int peer_id; /* 0 = any peer. */
+    char clip[SCRIPT_CLIP_NAME_MAX]; /* Empty = any clip. */
+    bool dead;
+} ScriptHandler;
 
 struct Script {
     lua_State *L;
@@ -38,22 +60,25 @@ struct Script {
     void *ctx;
     size_t mem_used;
     int hooks_left;
-    ScriptMouse mouse;   /* Last successfully read cursor state. */
+    ScriptMouse mouse; /* Last successfully read cursor state. */
     int id;
     /* Whether the global table holds an update function, refreshed after every
      * call into Lua (the only time it can change). The host asks for it many
      * times per tick, once per overlay and peer. */
     bool has_update;
     char name[128];
-    const ScriptHostExtOps *ext;   /* NULL: clip / transform / input functions are no-ops. */
-    /* yagp.on handlers: count per event, plus the legacy globals (on_moved ...)
-     * found after the last call. subs = the union, as reported to the host. */
+    const ScriptHostExtOps *ext; /* NULL: clip / transform / input functions are no-ops. */
+    /* yagp.on handlers in subscription order, plus per-event counts and legacy
+     * globals (on_moved ...) found after the last call. */
+    ScriptHandler handlers[SCRIPT_HANDLER_SLOTS];
+    int handler_len;
     int handler_count[SEV_COUNT];
     int handlers_total;
     unsigned legacy, subs, reported;
     int next_handle;
-    int depth;                     /* Handler lists being iterated (no compaction meanwhile). */
-    int dead_handlers;             /* Removed entries still in the lists. */
+    int depth; /* Handler lists being iterated (no compaction meanwhile). */
+    int dead_handlers; /* Removed entries still in handlers[]. */
+    int global_keys_ref; /* Registry ref to pre-interned global callback names. */
     Timer timers[SCRIPT_MAX_TIMERS];
     int timer_count;
     /* yagp.log / print: fixed window plus a summary of what was dropped. */
@@ -66,14 +91,27 @@ struct Script {
     int notify_dropped;
 };
 
-/* Registry keys (addresses are unique and never collected). */
-static char HANDLERS_KEY, EVTABLES_KEY;
+/* Registry key for reused input/cursor event tables (unique address, never collected). */
+static char EVTABLES_KEY;
+
+/* Cached reciprocal of QueryPerformanceFrequency() (constant for system uptime). */
+static double qpc_inv_freq(void)
+{
+    static double inv;
+    if (inv == 0.0) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        inv = f.QuadPart > 0 ? 1.0 / (double)f.QuadPart : 1.0;
+    }
+    return inv;
+}
 
 static const char *const EVENT_NAMES[SEV_COUNT] = {
-    "mouse_down", "mouse_up", "click", "double_click", "mouse_enter", "mouse_leave", "hover",
-    "mouse_move", "wheel", "drag_start", "drag", "drag_end",
-    "cursor", "peer_moved", "peer_added", "peer_removed", "collide", "separate", "moved",
-    "screens_changed", "frame", "clip_end", "transform_end",
+    "mouse_down",      "mouse_up",        "click",         "double_click", "mouse_enter",   "mouse_leave",
+    "hover",           "mouse_move",      "wheel",         "drag_start",   "drag",          "drag_end",
+    "cursor",          "peer_moved",      "peer_added",    "peer_removed", "collide",       "separate",
+    "moved",           "screens_changed", "frame",         "clip_end",     "transform_end", "host",
+    "windows_changed", "minute",          "media_changed", "audio_peak",
 };
 
 static void *limited_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
@@ -237,10 +275,14 @@ static int l_move(lua_State *L)
 static void push_rect(lua_State *L, const RECT *r)
 {
     lua_createtable(L, 0, 4);
-    lua_pushinteger(L, r->left);              lua_setfield(L, -2, "x");
-    lua_pushinteger(L, r->top);               lua_setfield(L, -2, "y");
-    lua_pushinteger(L, r->right - r->left);   lua_setfield(L, -2, "w");
-    lua_pushinteger(L, r->bottom - r->top);   lua_setfield(L, -2, "h");
+    lua_pushinteger(L, r->left);
+    lua_setfield(L, -2, "x");
+    lua_pushinteger(L, r->top);
+    lua_setfield(L, -2, "y");
+    lua_pushinteger(L, r->right - r->left);
+    lua_setfield(L, -2, "w");
+    lua_pushinteger(L, r->bottom - r->top);
+    lua_setfield(L, -2, "h");
 }
 
 /* { x, y, w, h, work = {x, y, w, h}, dpi, primary, index } */
@@ -324,26 +366,46 @@ static int l_fits(lua_State *L)
 static void push_peer(lua_State *L, const ScriptPeer *p)
 {
     lua_createtable(L, 0, 20);
-    lua_pushinteger(L, p->id);                   lua_setfield(L, -2, "id");
-    lua_pushstring(L, p->name ? p->name : "");   lua_setfield(L, -2, "name");
-    lua_pushnumber(L, p->x);                     lua_setfield(L, -2, "x");
-    lua_pushnumber(L, p->y);                     lua_setfield(L, -2, "y");
-    lua_pushinteger(L, p->w);                    lua_setfield(L, -2, "w");
-    lua_pushinteger(L, p->h);                    lua_setfield(L, -2, "h");
-    lua_pushnumber(L, p->hx);                    lua_setfield(L, -2, "hx");
-    lua_pushnumber(L, p->hy);                    lua_setfield(L, -2, "hy");
-    lua_pushinteger(L, p->hw);                   lua_setfield(L, -2, "hw");
-    lua_pushinteger(L, p->hh);                   lua_setfield(L, -2, "hh");
-    lua_pushnumber(L, p->hx + p->hw / 2.0);      lua_setfield(L, -2, "cx");
-    lua_pushnumber(L, p->hy + p->hh / 2.0);      lua_setfield(L, -2, "cy");
-    lua_pushnumber(L, p->vx);                    lua_setfield(L, -2, "vx");
-    lua_pushnumber(L, p->vy);                    lua_setfield(L, -2, "vy");
-    lua_pushboolean(L, p->scripted);             lua_setfield(L, -2, "scripted");
-    lua_pushboolean(L, p->paused);               lua_setfield(L, -2, "paused");
-    lua_pushboolean(L, p->still);                 lua_setfield(L, -2, "still");
-    lua_pushboolean(L, p->follower);            lua_setfield(L, -2, "follower");
-    lua_pushboolean(L, p->leader);                lua_setfield(L, -2, "leader");
-    lua_pushinteger(L, p->leader_id);             lua_setfield(L, -2, "leader_id");
+    lua_pushinteger(L, p->id);
+    lua_setfield(L, -2, "id");
+    lua_pushstring(L, p->name ? p->name : "");
+    lua_setfield(L, -2, "name");
+    lua_pushnumber(L, p->x);
+    lua_setfield(L, -2, "x");
+    lua_pushnumber(L, p->y);
+    lua_setfield(L, -2, "y");
+    lua_pushinteger(L, p->w);
+    lua_setfield(L, -2, "w");
+    lua_pushinteger(L, p->h);
+    lua_setfield(L, -2, "h");
+    lua_pushnumber(L, p->hx);
+    lua_setfield(L, -2, "hx");
+    lua_pushnumber(L, p->hy);
+    lua_setfield(L, -2, "hy");
+    lua_pushinteger(L, p->hw);
+    lua_setfield(L, -2, "hw");
+    lua_pushinteger(L, p->hh);
+    lua_setfield(L, -2, "hh");
+    lua_pushnumber(L, p->hx + p->hw / 2.0);
+    lua_setfield(L, -2, "cx");
+    lua_pushnumber(L, p->hy + p->hh / 2.0);
+    lua_setfield(L, -2, "cy");
+    lua_pushnumber(L, p->vx);
+    lua_setfield(L, -2, "vx");
+    lua_pushnumber(L, p->vy);
+    lua_setfield(L, -2, "vy");
+    lua_pushboolean(L, p->scripted);
+    lua_setfield(L, -2, "scripted");
+    lua_pushboolean(L, p->paused);
+    lua_setfield(L, -2, "paused");
+    lua_pushboolean(L, p->still);
+    lua_setfield(L, -2, "still");
+    lua_pushboolean(L, p->follower);
+    lua_setfield(L, -2, "follower");
+    lua_pushboolean(L, p->leader);
+    lua_setfield(L, -2, "leader");
+    lua_pushinteger(L, p->leader_id);
+    lua_setfield(L, -2, "leader_id");
 }
 
 static int read_peers(Script *s, ScriptPeer *out)
@@ -440,6 +502,16 @@ static int l_hitbox(lua_State *L)
     return 4;
 }
 
+/* Validates four hitbox integer arguments (x, y, w, h) starting at first_arg. */
+static void check_hitbox_args(lua_State *L, int first_arg, int box[4])
+{
+    for (int i = 0; i < 4; ++i) {
+        lua_Integer v = luaL_checkinteger(L, first_arg + i);
+        luaL_argcheck(L, v >= 0 && v <= 65535 && (i < 2 || v > 0), first_arg + i, TXT_U8_COORD_RANGE);
+        box[i] = (int)v;
+    }
+}
+
 /* set_hitbox(x, y, w, h) in GIF pixels, or set_hitbox(nil) for automatic. */
 static int l_set_hitbox(lua_State *L)
 {
@@ -449,12 +521,8 @@ static int l_set_hitbox(lua_State *L)
         s->ops->set_hitbox(s->ctx, NULL);
         return 0;
     }
-    lua_Integer v[4];
-    for (int i = 0; i < 4; ++i) {
-        v[i] = luaL_checkinteger(L, i + 1);
-        luaL_argcheck(L, v[i] >= 0 && v[i] <= 65535 && (i < 2 || v[i] > 0), i + 1, TXT_U8_COORD_RANGE);
-    }
-    int box[4] = {(int)v[0], (int)v[1], (int)v[2], (int)v[3]};
+    int box[4];
+    check_hitbox_args(L, 1, box);
     s->ops->set_hitbox(s->ctx, box);
     return 0;
 }
@@ -493,13 +561,20 @@ static int l_mouse(lua_State *L)
     bool over = m->x >= l && m->x < l + hw && m->y >= t && m->y < t + hh;
     POINT p = {m->x, m->y};
     lua_createtable(L, 0, 8);
-    lua_pushinteger(L, m->x);      lua_setfield(L, -2, "x");
-    lua_pushinteger(L, m->y);      lua_setfield(L, -2, "y");
-    lua_pushboolean(L, m->left);   lua_setfield(L, -2, "left");
-    lua_pushboolean(L, m->right);  lua_setfield(L, -2, "right");
-    lua_pushboolean(L, m->middle); lua_setfield(L, -2, "middle");
-    lua_pushboolean(L, over);      lua_setfield(L, -2, "over");
-    lua_pushboolean(L, valid);     lua_setfield(L, -2, "valid");
+    lua_pushinteger(L, m->x);
+    lua_setfield(L, -2, "x");
+    lua_pushinteger(L, m->y);
+    lua_setfield(L, -2, "y");
+    lua_pushboolean(L, m->left);
+    lua_setfield(L, -2, "left");
+    lua_pushboolean(L, m->right);
+    lua_setfield(L, -2, "right");
+    lua_pushboolean(L, m->middle);
+    lua_setfield(L, -2, "middle");
+    lua_pushboolean(L, over);
+    lua_setfield(L, -2, "over");
+    lua_pushboolean(L, valid);
+    lua_setfield(L, -2, "valid");
     lua_pushinteger(L, monitors_index_at(p) + 1);
     lua_setfield(L, -2, "monitor");
     return 1;
@@ -507,10 +582,9 @@ static int l_mouse(lua_State *L)
 
 static int l_time(lua_State *L)
 {
-    LARGE_INTEGER t, f;
+    LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
-    QueryPerformanceFrequency(&f);
-    lua_pushnumber(L, (double)t.QuadPart / (double)f.QuadPart);
+    lua_pushnumber(L, (double)t.QuadPart * qpc_inv_freq());
     return 1;
 }
 
@@ -666,12 +740,30 @@ static int log_call(lua_State *L, int level)
     return 0;
 }
 
-static int l_log_trace(lua_State *L) { return log_call(L, LOG_TRACE); }
-static int l_log_debug(lua_State *L) { return log_call(L, LOG_DEBUG); }
-static int l_log_info(lua_State *L) { return log_call(L, LOG_INFO); }
-static int l_log_warn(lua_State *L) { return log_call(L, LOG_WARN); }
-static int l_log_error(lua_State *L) { return log_call(L, LOG_ERROR); }
-static int l_log_fatal(lua_State *L) { return log_call(L, LOG_FATAL); }
+static int l_log_trace(lua_State *L)
+{
+    return log_call(L, LOG_TRACE);
+}
+static int l_log_debug(lua_State *L)
+{
+    return log_call(L, LOG_DEBUG);
+}
+static int l_log_info(lua_State *L)
+{
+    return log_call(L, LOG_INFO);
+}
+static int l_log_warn(lua_State *L)
+{
+    return log_call(L, LOG_WARN);
+}
+static int l_log_error(lua_State *L)
+{
+    return log_call(L, LOG_ERROR);
+}
+static int l_log_fatal(lua_State *L)
+{
+    return log_call(L, LOG_FATAL);
+}
 
 /* print -> INFO log; keeps its old tostring/tab formatting (unlike log.*,
  * which never calls __tostring and never raises). Documented in README. */
@@ -696,21 +788,18 @@ static int l_print(lua_State *L)
 }
 
 /* ---- subscriptions (yagp.on / off) and timers ------------------------------
- * Handlers live in registry tables: HANDLERS_KEY[ev + 1] is the list of entry
- * tables for ev, in subscription order; BYID_KEY[handle] is the entry. An
- * entry is {fn = f, id = h, ev = e, <options>, <filter state>}. The host only
- * calls into Lua for events whose bit is in script_subscriptions(), so an
- * unsubscribed event costs one bit test. */
-
-static char BYID_KEY;
+ * Handlers live in s->handlers[] (subscription order) with Lua callbacks
+ * anchored in the registry. Filter options and state stay in C so filtered
+ * cursor/peer events never enter Lua. The host only calls in for events whose
+ * bit is set in script_subscriptions(), so an unsubscribed event costs one
+ * bit test. */
 
 static double script_now(Script *s)
 {
     if (s->ext && s->ext->now) return s->ext->now(s->ctx);
-    LARGE_INTEGER t, f;
+    LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
-    QueryPerformanceFrequency(&f);
-    return (double)t.QuadPart / (double)f.QuadPart;
+    return (double)t.QuadPart * qpc_inv_freq();
 }
 
 /* Pushes registry[key], creating an empty table on first use. */
@@ -723,30 +812,21 @@ static void push_reg_table(lua_State *L, const void *key)
     lua_rawsetp(L, LUA_REGISTRYINDEX, key);
 }
 
-/* Pushes the handler list of ev (created on first use). */
-static void push_handler_list(lua_State *L, int ev)
-{
-    push_reg_table(L, &HANDLERS_KEY);
-    if (lua_rawgeti(L, -1, ev + 1) != LUA_TTABLE) {
-        lua_pop(L, 1);
-        lua_newtable(L);
-        lua_pushvalue(L, -1);
-        lua_rawseti(L, -3, ev + 1);
-    }
-    lua_remove(L, -2);
-}
-
-static const char *const LEGACY_NAMES[] = {"on_moved", "on_screens_changed", "on_collide", "on_separate"};
 static const int LEGACY_EVENTS[] = {SEV_MOVED, SEV_SCREENS_CHANGED, SEV_COLLIDE, SEV_SEPARATE};
 
 static const char *legacy_name(int ev)
 {
     switch (ev) {
-    case SEV_MOVED: return "on_moved";
-    case SEV_SCREENS_CHANGED: return "on_screens_changed";
-    case SEV_COLLIDE: return "on_collide";
-    case SEV_SEPARATE: return "on_separate";
-    default: return NULL;
+    case SEV_MOVED:
+        return "on_moved";
+    case SEV_SCREENS_CHANGED:
+        return "on_screens_changed";
+    case SEV_COLLIDE:
+        return "on_collide";
+    case SEV_SEPARATE:
+        return "on_separate";
+    default:
+        return NULL;
     }
 }
 
@@ -814,16 +894,6 @@ static void set_bool(lua_State *L, int t, const char *k, bool v)
     lua_setfield(L, t, k);
 }
 
-static double get_num(lua_State *L, int t, const char *k, double def)
-{
-    t = lua_absindex(L, t);
-    lua_getfield(L, t, k);
-    int isnum = 0;
-    double v = (double)lua_tonumberx(L, -1, &isnum);
-    lua_pop(L, 1);
-    return isnum ? v : def;
-}
-
 static bool get_bool(lua_State *L, int t, const char *k)
 {
     t = lua_absindex(L, t);
@@ -832,35 +902,20 @@ static bool get_bool(lua_State *L, int t, const char *k)
     lua_pop(L, 1);
     return v;
 }
-/* Drops dead entries from every handler list. Only between dispatches (an
- * index shift during one would skip or repeat handlers). */
-static void compact_handlers(lua_State *L, Script *s)
+
+/* Drops dead entries from s->handlers[] between dispatches (compacting while
+ * iterating would shift indices and skip or repeat handlers). */
+static void compact_handlers(Script *s)
 {
     if (!s->dead_handlers || s->depth > 0) return;
-    push_reg_table(L, &HANDLERS_KEY);
-    int lists = lua_gettop(L);
-    for (int e = 0; e < SEV_COUNT; ++e) {
-        if (lua_rawgeti(L, lists, e + 1) != LUA_TTABLE) {
-            lua_pop(L, 1);
-            continue;
+    int w = 0;
+    for (int i = 0; i < s->handler_len; ++i) {
+        if (!s->handlers[i].dead) {
+            if (w != i) s->handlers[w] = s->handlers[i];
+            ++w;
         }
-        int list = lua_gettop(L);
-        lua_Integer n = (lua_Integer)lua_rawlen(L, list), w = 1;
-        for (lua_Integer i = 1; i <= n; ++i) {
-            lua_rawgeti(L, list, i);
-            if (get_bool(L, -1, "dead")) {
-                lua_pop(L, 1);
-                continue;
-            }
-            lua_rawseti(L, list, w++);
-        }
-        for (; w <= n; ++w) {
-            lua_pushnil(L);
-            lua_rawseti(L, list, w);
-        }
-        lua_pop(L, 1);
     }
-    lua_pop(L, 1);
+    s->handler_len = w;
     s->dead_handlers = 0;
 }
 
@@ -882,27 +937,32 @@ static int l_on(lua_State *L)
     luaL_checktype(L, 2, LUA_TFUNCTION);
     int opts = lua_isnoneornil(L, 3) ? 0 : 3;
     if (opts) luaL_checktype(L, 3, LUA_TTABLE);
-    if (s->handlers_total >= SCRIPT_MAX_HANDLERS) return luaL_error(L, TXT_U8_TOO_MANY, SCRIPT_MAX_HANDLERS);
-    compact_handlers(L, s);
+    compact_handlers(s);
+    if (s->handlers_total >= SCRIPT_MAX_HANDLERS || s->handler_len >= SCRIPT_HANDLER_SLOTS)
+        return luaL_error(L, TXT_U8_TOO_MANY, SCRIPT_MAX_HANDLERS);
 
-    lua_createtable(L, 0, 8);
-    int entry = lua_gettop(L);
-    lua_pushvalue(L, 2);
-    lua_setfield(L, entry, "fn");
-    int id = ++s->next_handle;
-    set_int(L, entry, "id", id);
-    set_int(L, entry, "ev", ev);
-    /* Options, validated here so a typo fails at the call, not silently later. */
+    ScriptHandler h;
+    memset(&h, 0, sizeof(h));
+    h.ev = ev;
+    h.fn_ref = LUA_NOREF;
+    h.frames_ref = LUA_NOREF;
+    h.last_time = -1e9;
+
+    /* Validate all options before allocating registry refs so errors leak nothing. */
+    int frames_idx = 0;
     if (ev == SEV_CURSOR) {
-        set_num(L, entry, "min_move", opt_number(L, opts, "min_move", 0, 1e6, 0));
-        set_num(L, entry, "radius", opt_number(L, opts, "radius", 0, 1e6, 0));
-        set_num(L, entry, "rate", opt_number(L, opts, "rate", 0, 1000, 0));
-        set_num(L, entry, "lt", -1e9);
+        h.min_move = opt_number(L, opts, "min_move", 0, 1e6, 0);
+        h.radius = opt_number(L, opts, "radius", 0, 1e6, 0);
+        h.rate = opt_number(L, opts, "rate", 0, 1000, 0);
     } else if (ev == SEV_PEER_MOVED || ev == SEV_PEER_ADDED || ev == SEV_PEER_REMOVED) {
-        set_num(L, entry, "peer", opt_number(L, opts, "id", 0, 2147483647.0, 0));
-        set_num(L, entry, "radius", opt_number(L, opts, "radius", 0, 1e6, 0));
+        h.peer_id = (int)opt_number(L, opts, "id", 0, 2147483647.0, 0);
+        h.radius = opt_number(L, opts, "radius", 0, 1e6, 0);
     } else if (ev == SEV_FRAME || ev == SEV_CLIP_END) {
-        if (opt_string(L, opts, "clip")) lua_setfield(L, entry, "clip");
+        if (opt_string(L, opts, "clip")) {
+            const char *clip = lua_tostring(L, -1);
+            strncpy_s(h.clip, sizeof(h.clip), clip ? clip : "", _TRUNCATE);
+            lua_pop(L, 1);
+        }
         if (ev == SEV_FRAME && opts && lua_getfield(L, opts, "frames") != LUA_TNIL) {
             /* {3, 7} (1-based) -> set {[2] = true, [6] = true} keyed 0-based. */
             if (!lua_istable(L, -1)) return luaL_error(L, TXT_U8_BAD_OPTION, "frames");
@@ -917,24 +977,22 @@ static int l_on(lua_State *L)
                 lua_pushboolean(L, 1);
                 lua_rawseti(L, -2, f - 1);
             }
-            lua_setfield(L, entry, "frames");
-            lua_pop(L, 1);
+            lua_remove(L, -2); /* Drop the original opts.frames table, keep set on top. */
+            frames_idx = lua_gettop(L);
         } else if (ev == SEV_FRAME && opts) {
             lua_pop(L, 1);
         }
     }
-    push_handler_list(L, ev);
-    lua_pushvalue(L, entry);
-    lua_rawseti(L, -2, (lua_Integer)lua_rawlen(L, -2) + 1);
-    lua_pop(L, 1);
-    push_reg_table(L, &BYID_KEY);
-    lua_pushvalue(L, entry);
-    lua_rawseti(L, -2, id);
-    lua_pop(L, 1);
+
+    if (frames_idx) h.frames_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    lua_pushvalue(L, 2);
+    h.fn_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    h.id = ++s->next_handle;
+    s->handlers[s->handler_len++] = h;
     s->handler_count[ev]++;
     s->handlers_total++;
     refresh_subs(s);
-    lua_pushinteger(L, id);
+    lua_pushinteger(L, h.id);
     return 1;
 }
 
@@ -943,18 +1001,25 @@ static int l_off(lua_State *L)
 {
     Script *s = self(L);
     lua_Integer id = luaL_checkinteger(L, 1);
-    push_reg_table(L, &BYID_KEY);
-    if (lua_rawgeti(L, -1, id) != LUA_TTABLE) return 0;
-    set_bool(L, -1, "dead", true);
-    int ev = (int)get_num(L, -1, "ev", 0);
-    lua_pop(L, 1);
-    lua_pushnil(L);
-    lua_rawseti(L, -2, id);
-    if (ev >= 0 && ev < SEV_COUNT && s->handler_count[ev] > 0) s->handler_count[ev]--;
-    s->handlers_total--;
-    s->dead_handlers++;
-    compact_handlers(L, s);
-    refresh_subs(s);
+    for (int i = 0; i < s->handler_len; ++i) {
+        ScriptHandler *h = &s->handlers[i];
+        if (h->dead || h->id != id) continue;
+        h->dead = true;
+        if (h->fn_ref != LUA_NOREF) {
+            luaL_unref(L, LUA_REGISTRYINDEX, h->fn_ref);
+            h->fn_ref = LUA_NOREF;
+        }
+        if (h->frames_ref != LUA_NOREF) {
+            luaL_unref(L, LUA_REGISTRYINDEX, h->frames_ref);
+            h->frames_ref = LUA_NOREF;
+        }
+        if (h->ev >= 0 && h->ev < SEV_COUNT && s->handler_count[h->ev] > 0) s->handler_count[h->ev]--;
+        s->handlers_total--;
+        s->dead_handlers++;
+        compact_handlers(s);
+        refresh_subs(s);
+        break;
+    }
     return 0;
 }
 
@@ -980,8 +1045,14 @@ static int add_timer(lua_State *L, bool repeat)
     return 1;
 }
 
-static int l_after(lua_State *L) { return add_timer(L, false); }
-static int l_every(lua_State *L) { return add_timer(L, true); }
+static int l_after(lua_State *L)
+{
+    return add_timer(L, false);
+}
+static int l_every(lua_State *L)
+{
+    return add_timer(L, true);
+}
 
 static void remove_timer(lua_State *L, Script *s, int i)
 {
@@ -1004,11 +1075,6 @@ static int l_cancel(lua_State *L)
 }
 /* ---- clips, playback, composition, input behaviour --------------------------
  * Thin argument checks; the host does the work through ScriptHostExtOps. */
-
-static const ScriptHostExtOps *ext(lua_State *L)
-{
-    return self(L)->ext;
-}
 
 /* One WARN line when a notify window ends with suppressed calls. */
 static void flush_notify_summary(Script *s, double now)
@@ -1108,6 +1174,28 @@ static int l_unload(lua_State *L)
     return 0;
 }
 
+/* Pushes a Lua table describing a clip ({w, h, ready, frames?, duration?, delays?}). */
+static void push_clip_info_table(lua_State *L, const ScriptClipInfo *ci)
+{
+    lua_createtable(L, 0, 6);
+    int t = lua_gettop(L);
+    set_int(L, t, "w", ci->w);
+    set_int(L, t, "h", ci->h);
+    set_bool(L, t, "ready", ci->frames > 0);
+    if (ci->frames > 0) {
+        set_int(L, t, "frames", ci->frames);
+        set_num(L, t, "duration", ci->duration);
+        if (ci->delays) {
+            lua_createtable(L, ci->frames, 0);
+            for (int i = 0; i < ci->frames; ++i) {
+                lua_pushnumber(L, ci->delays[i] / 1000.0);
+                lua_rawseti(L, -2, i + 1);
+            }
+            lua_setfield(L, t, "delays");
+        }
+    }
+}
+
 /* yagp.clip_info(name) -> {w, h, frames, duration, delays, ready} | nil */
 static int l_clip_info(lua_State *L)
 {
@@ -1123,23 +1211,7 @@ static int l_clip_info(lua_State *L)
         lua_pushnil(L);
         return 1;
     }
-    lua_createtable(L, 0, 6);
-    int t = lua_gettop(L);
-    set_int(L, t, "w", ci.w);
-    set_int(L, t, "h", ci.h);
-    set_bool(L, t, "ready", ci.frames > 0);
-    if (ci.frames > 0) {
-        set_int(L, t, "frames", ci.frames);
-        set_num(L, t, "duration", ci.duration);
-        if (ci.delays) {
-            lua_createtable(L, ci.frames, 0);
-            for (int i = 0; i < ci.frames; ++i) {
-                lua_pushnumber(L, ci.delays[i] / 1000.0);
-                lua_rawseti(L, -2, i + 1);
-            }
-            lua_setfield(L, t, "delays");
-        }
-    }
+    push_clip_info_table(L, &ci);
     return 1;
 }
 
@@ -1152,6 +1224,38 @@ static int anchor_from(lua_State *L, int opts)
     return i;
 }
 
+/* Parses the optional play options table at stack index opts (or 0 for defaults). */
+static void parse_play_opts(lua_State *L, int opts, ScriptPlay *p)
+{
+    if (opts) luaL_checktype(L, opts, LUA_TTABLE);
+    p->from = (int)opt_number(L, opts, "from", 1, 65535, 0) - 1;
+    p->to = (int)opt_number(L, opts, "to", 1, 65535, 0) - 1;
+    if (p->from >= 0 && p->to >= 0) luaL_argcheck(L, p->from <= p->to, opts, TXT_U8_BAD_RANGE);
+    p->loops = -1;
+    if (opts) {
+        int t = lua_getfield(L, opts, "loop");
+        if (t == LUA_TBOOLEAN)
+            p->loops = lua_toboolean(L, -1) ? -1 : 1;
+        else if (t == LUA_TNUMBER) {
+            lua_Integer n = lua_tointeger(L, -1);
+            if (n < 1 || n > 1000000) luaL_error(L, TXT_U8_BAD_OPTION, "loop");
+            p->loops = (int)n;
+        } else if (t != LUA_TNIL) {
+            luaL_error(L, TXT_U8_BAD_OPTION, "loop");
+        }
+        lua_pop(L, 1);
+    }
+    p->speed = opt_number(L, opts, "speed", 0.1, 10, 1);
+    p->anchor = anchor_from(L, opts);
+    p->sync = opts && get_bool(L, opts, "sync");
+    p->restart = true;
+    if (opts) {
+        lua_getfield(L, opts, "restart");
+        if (!lua_isnil(L, -1)) p->restart = lua_toboolean(L, -1);
+        lua_pop(L, 1);
+    }
+}
+
 /* yagp.play(name [, {from, to, loop, speed, anchor, sync, restart}]) -> true | nil, err */
 static int l_play(lua_State *L)
 {
@@ -1159,31 +1263,8 @@ static int l_play(lua_State *L)
     if (static_media(s)) return fail_with(L, TXT_U8_STATIC_NO_ANIM);
     const char *name = check_clip_name(L, 1);
     int opts = lua_isnoneornil(L, 2) ? 0 : 2;
-    if (opts) luaL_checktype(L, 2, LUA_TTABLE);
     ScriptPlay p;
-    p.from = (int)opt_number(L, opts, "from", 1, 65535, 0) - 1;
-    p.to = (int)opt_number(L, opts, "to", 1, 65535, 0) - 1;
-    if (p.from >= 0 && p.to >= 0) luaL_argcheck(L, p.from <= p.to, 2, TXT_U8_BAD_RANGE);
-    p.loops = -1;
-    if (opts) {
-        int t = lua_getfield(L, opts, "loop");
-        if (t == LUA_TBOOLEAN) p.loops = lua_toboolean(L, -1) ? -1 : 1;
-        else if (t == LUA_TNUMBER) {
-            lua_Integer n = lua_tointeger(L, -1);
-            if (n < 1 || n > 1000000) return luaL_error(L, TXT_U8_BAD_OPTION, "loop");
-            p.loops = (int)n;
-        } else if (t != LUA_TNIL) return luaL_error(L, TXT_U8_BAD_OPTION, "loop");
-        lua_pop(L, 1);
-    }
-    p.speed = opt_number(L, opts, "speed", 0.1, 10, 1);
-    p.anchor = anchor_from(L, opts);
-    p.sync = opts && get_bool(L, opts, "sync");
-    p.restart = true;
-    if (opts) {
-        lua_getfield(L, opts, "restart");
-        if (!lua_isnil(L, -1)) p.restart = lua_toboolean(L, -1);
-        lua_pop(L, 1);
-    }
+    parse_play_opts(L, opts, &p);
     char err[256] = "";
     if (!s->ext || !s->ext->play) return fail_with(L, NULL);
     if (!s->ext->play(s->ctx, name, &p, err, sizeof(err))) return fail_with(L, err);
@@ -1211,8 +1292,10 @@ static int l_frame(lua_State *L)
     if (s->ext && s->ext->get_frame) s->ext->get_frame(s->ctx, &name, &frame, &frames);
     lua_pushstring(L, name ? name : "main");
     lua_pushinteger(L, frame + 1);
-    if (frames > 0) lua_pushinteger(L, frames);
-    else lua_pushnil(L);
+    if (frames > 0)
+        lua_pushinteger(L, frames);
+    else
+        lua_pushnil(L);
     return 3;
 }
 
@@ -1270,9 +1353,58 @@ static void apply_matrix(lua_State *L, const double m[6], double duration, int e
 static int l_set_matrix(lua_State *L)
 {
     double m[6];
-    for (int i = 0; i < 6; ++i) m[i] = luaL_checknumber(L, i + 1);
+    for (int i = 0; i < 6; ++i)
+        m[i] = luaL_checknumber(L, i + 1);
     apply_matrix(L, m, check_duration(L, 7), easing_from(L, 8));
     return 0;
+}
+
+/* Composes a 2D affine matrix from a set_transform options table for target
+ * (either s->ctx or a resolved follower), returning duration and easing. */
+static void build_transform_from_table(lua_State *L, Script *s, void *target, int tab_arg, double m[6],
+                                       double *duration, int *easing)
+{
+    const double rad = 3.14159265358979323846 / 180.0;
+    luaL_checktype(L, tab_arg, LUA_TTABLE);
+    double sx = opt_number(L, tab_arg, "sx", -8, 8, 1);
+    double sy = opt_number(L, tab_arg, "sy", -8, 8, 1);
+    double a = opt_number(L, tab_arg, "angle", -3600, 3600, 0) * rad;
+    double tkx = tan(opt_number(L, tab_arg, "kx", -80, 80, 0) * rad);
+    double tky = tan(opt_number(L, tab_arg, "ky", -80, 80, 0) * rad);
+    double tx = opt_number(L, tab_arg, "tx", -4096, 4096, 0);
+    double ty = opt_number(L, tab_arg, "ty", -4096, 4096, 0);
+    double x = 0, y = 0;
+    int w = 1, h = 1;
+    s->ops->get_rect(target, &x, &y, &w, &h);
+    /* GIF pixels -> window pixels: the window shows the current clip at its display size. */
+    double gw = w, gh = h;
+    const char *cur = NULL;
+    int frame = 0, frames = 0;
+    ScriptClipInfo ci;
+    if (s->ext && s->ext->get_frame && s->ext->clip_info) {
+        s->ext->get_frame(target, &cur, &frame, &frames);
+        if (cur && s->ext->clip_info(target, cur, &ci) && ci.w > 0 && ci.h > 0) {
+            gw = ci.w;
+            gh = ci.h;
+        }
+    }
+    double cx = opt_number(L, tab_arg, "px", -65535, 65535, gw / 2) * w / gw;
+    double cy = opt_number(L, tab_arg, "py", -65535, 65535, gh) * h / gh;
+    /* Row vectors (p' = p * M): linear part S * K * R, then T(-c) ... T(c + t). */
+    double ca = cos(a), sa = sin(a);
+    double k11 = sx, k12 = sx * tky, k21 = sy * tkx, k22 = sy;
+    m[0] = k11 * ca - k12 * sa;
+    m[1] = k11 * sa + k12 * ca;
+    m[2] = k21 * ca - k22 * sa;
+    m[3] = k21 * sa + k22 * ca;
+    m[4] = cx + tx - cx * m[0] - cy * m[2];
+    m[5] = cy + ty - cx * m[1] - cy * m[3];
+    *duration = opt_number(L, tab_arg, "duration", 0, 60, 0);
+    *easing = SEASE_OUT;
+    if (opt_string(L, tab_arg, "easing")) {
+        *easing = easing_from(L, lua_gettop(L));
+        lua_pop(L, 1);
+    }
 }
 
 /* yagp.set_transform{sx, sy, angle, kx, ky, px, py, tx, ty, duration, easing}
@@ -1281,43 +1413,10 @@ static int l_set_matrix(lua_State *L)
  * screen), then move by (tx, ty) display pixels. */
 static int l_set_transform(lua_State *L)
 {
-    const double rad = 3.14159265358979323846 / 180.0;
-    luaL_checktype(L, 1, LUA_TTABLE);
     Script *s = self(L);
-    double sx = opt_number(L, 1, "sx", -8, 8, 1), sy = opt_number(L, 1, "sy", -8, 8, 1);
-    double a = opt_number(L, 1, "angle", -3600, 3600, 0) * rad;
-    double tkx = tan(opt_number(L, 1, "kx", -80, 80, 0) * rad), tky = tan(opt_number(L, 1, "ky", -80, 80, 0) * rad);
-    double tx = opt_number(L, 1, "tx", -4096, 4096, 0), ty = opt_number(L, 1, "ty", -4096, 4096, 0);
-    double x, y;
-    int w, h;
-    host_rect(s, &x, &y, &w, &h);
-    /* GIF pixels -> window pixels: the window shows the current clip at its display size. */
-    double gw = w, gh = h;
-    const char *cur = NULL;
-    int frame = 0, frames = 0;
-    ScriptClipInfo ci;
-    if (s->ext && s->ext->get_frame && s->ext->clip_info) {
-        s->ext->get_frame(s->ctx, &cur, &frame, &frames);
-        if (cur && s->ext->clip_info(s->ctx, cur, &ci) && ci.w > 0 && ci.h > 0) {
-            gw = ci.w;
-            gh = ci.h;
-        }
-    }
-    double cx = opt_number(L, 1, "px", -65535, 65535, gw / 2) * w / gw;
-    double cy = opt_number(L, 1, "py", -65535, 65535, gh) * h / gh;
-    /* Row vectors (p' = p * M): linear part S * K * R, then T(-c) ... T(c + t). */
-    double ca = cos(a), sa = sin(a);
-    double k11 = sx, k12 = sx * tky, k21 = sy * tkx, k22 = sy;
-    double m[6];
-    m[0] = k11 * ca - k12 * sa;
-    m[1] = k11 * sa + k12 * ca;
-    m[2] = k21 * ca - k22 * sa;
-    m[3] = k21 * sa + k22 * ca;
-    m[4] = cx + tx - cx * m[0] - cy * m[2];
-    m[5] = cy + ty - cx * m[1] - cy * m[3];
-    double duration = opt_number(L, 1, "duration", 0, 60, 0);
+    double m[6], duration = 0;
     int easing = SEASE_OUT;
-    if (opt_string(L, 1, "easing")) easing = easing_from(L, lua_gettop(L));
+    build_transform_from_table(L, s, s->ctx, 1, m, &duration, &easing);
     apply_matrix(L, m, duration, easing);
     return 0;
 }
@@ -1396,8 +1495,7 @@ static int l_show(lua_State *L)
 static int l_set_paused(lua_State *L)
 {
     Script *s = self(L);
-    if (s->ext && s->ext->is_static && s->ext->is_static(s->ctx))
-        return fail_with(L, TXT_U8_STATIC_NO_ANIM);
+    if (s->ext && s->ext->is_static && s->ext->is_static(s->ctx)) return fail_with(L, TXT_U8_STATIC_NO_ANIM);
     bool paused = lua_toboolean(L, 1);
     if (s->ext && s->ext->set_paused) s->ext->set_paused(s->ctx, paused);
     return 0;
@@ -1565,16 +1663,13 @@ static int follower_set_hitbox(lua_State *L)
 {
     Script *s;
     void *t = follower_target(L, &s);
-    if (t && s->ops->set_hitbox) {
-        if (lua_isnoneornil(L, 2)) {
-            s->ops->set_hitbox(t, NULL);
-        } else {
-            lua_Integer v[4];
-            for (int i = 0; i < 4; ++i) v[i] = luaL_checkinteger(L, i + 2);
-            int box[4] = {(int)v[0], (int)v[1], (int)v[2], (int)v[3]};
-            s->ops->set_hitbox(t, box);
-        }
+    if (lua_isnoneornil(L, 2)) {
+        if (t && s->ops->set_hitbox) s->ops->set_hitbox(t, NULL);
+        return follower_self(L);
     }
+    int box[4];
+    check_hitbox_args(L, 2, box);
+    if (t && s->ops->set_hitbox) s->ops->set_hitbox(t, box);
     return follower_self(L);
 }
 
@@ -1584,8 +1679,10 @@ static int follower_name(lua_State *L)
     Script *s = self(L);
     const ScriptFollowerOps *ops = follower_api(s);
     const char *name = ops && ops->name ? ops->name(s->ctx, h->id) : NULL;
-    if (name) lua_pushstring(L, name);
-    else lua_pushnil(L);
+    if (name)
+        lua_pushstring(L, name);
+    else
+        lua_pushnil(L);
     return 1;
 }
 
@@ -1601,8 +1698,10 @@ static int follower_paused(lua_State *L)
     Script *s;
     void *t = follower_target(L, &s);
     const ScriptFollowerOps *ops = follower_api(s);
-    if (t && ops && ops->get_paused) lua_pushboolean(L, ops->get_paused(t));
-    else lua_pushnil(L);
+    if (t && ops && ops->get_paused)
+        lua_pushboolean(L, ops->get_paused(t));
+    else
+        lua_pushnil(L);
     return 1;
 }
 
@@ -1611,8 +1710,10 @@ static int follower_hidden(lua_State *L)
     Script *s;
     void *t = follower_target(L, &s);
     const ScriptFollowerOps *ops = follower_api(s);
-    if (t && ops && ops->get_hidden) lua_pushboolean(L, ops->get_hidden(t));
-    else lua_pushnil(L);
+    if (t && ops && ops->get_hidden)
+        lua_pushboolean(L, ops->get_hidden(t));
+    else
+        lua_pushnil(L);
     return 1;
 }
 
@@ -1650,6 +1751,7 @@ static int follower_clip(lua_State *L)
     if (follower_static_target(L, s, t)) return fail_with(L, TXT_U8_STATIC_NO_ANIM);
     const char *name = check_clip_name(L, 2);
     const char *rel = luaL_checkstring(L, 3);
+    luaL_argcheck(L, strcmp(name, "main") != 0, 2, TXT_U8_BAD_CLIP_NAME);
     if (!s->ext || !s->ext->load_clip) return fail_with(L, TXT_U8_UNAVAILABLE);
     char err[256] = "";
     if (!s->ext->load_clip(t, name, rel, err, sizeof(err))) return fail_with(L, err);
@@ -1663,7 +1765,7 @@ static int follower_unload(lua_State *L)
     if (!t) return follower_self(L);
     if (follower_static_target(L, s, t)) return fail_with(L, TXT_U8_STATIC_NO_ANIM);
     const char *name = check_clip_name(L, 2);
-    if (s->ext && s->ext->unload_clip) s->ext->unload_clip(t, name);
+    if (strcmp(name, "main") != 0 && s->ext && s->ext->unload_clip) s->ext->unload_clip(t, name);
     return follower_self(L);
 }
 
@@ -1675,31 +1777,8 @@ static int follower_play(lua_State *L)
     if (follower_static_target(L, s, t)) return fail_with(L, TXT_U8_STATIC_NO_ANIM);
     const char *name = check_clip_name(L, 2);
     int opts = lua_isnoneornil(L, 3) ? 0 : 3;
-    if (opts) luaL_checktype(L, opts, LUA_TTABLE);
     ScriptPlay p;
-    p.from = (int)opt_number(L, opts, "from", 1, 65535, 0) - 1;
-    p.to = (int)opt_number(L, opts, "to", 1, 65535, 0) - 1;
-    if (p.from >= 0 && p.to >= 0) luaL_argcheck(L, p.from <= p.to, opts, TXT_U8_BAD_RANGE);
-    p.loops = -1;
-    if (opts) {
-        int k = lua_getfield(L, opts, "loop");
-        if (k == LUA_TBOOLEAN) p.loops = lua_toboolean(L, -1) ? -1 : 1;
-        else if (k == LUA_TNUMBER) {
-            lua_Integer n = lua_tointeger(L, -1);
-            if (n < 1 || n > 1000000) return luaL_error(L, TXT_U8_BAD_OPTION, "loop");
-            p.loops = (int)n;
-        } else if (k != LUA_TNIL) return luaL_error(L, TXT_U8_BAD_OPTION, "loop");
-        lua_pop(L, 1);
-    }
-    p.speed = opt_number(L, opts, "speed", 0.1, 10, 1);
-    p.anchor = anchor_from(L, opts);
-    p.sync = opts && get_bool(L, opts, "sync");
-    p.restart = true;
-    if (opts) {
-        lua_getfield(L, opts, "restart");
-        if (!lua_isnil(L, -1)) p.restart = lua_toboolean(L, -1);
-        lua_pop(L, 1);
-    }
+    parse_play_opts(L, opts, &p);
     char err[256] = "";
     if (!s->ext || !s->ext->play) return fail_with(L, TXT_U8_UNAVAILABLE);
     if (!s->ext->play(t, name, &p, err, sizeof(err))) return fail_with(L, err);
@@ -1714,8 +1793,7 @@ static int follower_seek(lua_State *L)
     if (follower_static_target(L, s, t)) return fail_with(L, TXT_U8_STATIC_NO_ANIM);
     lua_Integer f = luaL_checkinteger(L, 2);
     luaL_argcheck(L, f >= 1 && f <= 65535, 2, TXT_U8_BAD_RANGE);
-    if (!s->ext || !s->ext->seek || !s->ext->seek(t, (int)f - 1))
-        return fail_with(L, TXT_U8_BAD_RANGE);
+    if (!s->ext || !s->ext->seek || !s->ext->seek(t, (int)f - 1)) return fail_with(L, TXT_U8_BAD_RANGE);
     return follower_self(L);
 }
 
@@ -1730,8 +1808,10 @@ static int follower_frame(lua_State *L)
     if (s->ext && s->ext->get_frame) s->ext->get_frame(t, &name, &frame, &frames);
     lua_pushstring(L, name ? name : "main");
     lua_pushinteger(L, frame + 1);
-    if (frames > 0) lua_pushinteger(L, frames);
-    else lua_pushnil(L);
+    if (frames > 0)
+        lua_pushinteger(L, frames);
+    else
+        lua_pushnil(L);
     return 3;
 }
 
@@ -1745,23 +1825,7 @@ static int follower_clip_info(lua_State *L)
     ScriptClipInfo ci;
     memset(&ci, 0, sizeof(ci));
     if (!s->ext || !s->ext->clip_info || !s->ext->clip_info(t, name, &ci)) return follower_nil(L);
-    lua_createtable(L, 0, 6);
-    int tab = lua_gettop(L);
-    set_int(L, tab, "w", ci.w);
-    set_int(L, tab, "h", ci.h);
-    set_bool(L, tab, "ready", ci.frames > 0);
-    if (ci.frames > 0) {
-        set_int(L, tab, "frames", ci.frames);
-        set_num(L, tab, "duration", ci.duration);
-        if (ci.delays) {
-            lua_createtable(L, ci.frames, 0);
-            for (int i = 0; i < ci.frames; ++i) {
-                lua_pushnumber(L, ci.delays[i] / 1000.0);
-                lua_rawseti(L, -2, i + 1);
-            }
-            lua_setfield(L, tab, "delays");
-        }
-    }
+    push_clip_info_table(L, &ci);
     return 1;
 }
 
@@ -1793,58 +1857,26 @@ static int follower_set_matrix(lua_State *L)
     void *t = follower_target(L, &s);
     if (!t) return follower_self(L);
     double m[6];
-    for (int i = 0; i < 6; ++i) m[i] = luaL_checknumber(L, i + 2);
+    for (int i = 0; i < 6; ++i)
+        m[i] = luaL_checknumber(L, i + 2);
     check_matrix(L, m);
     double duration = check_duration(L, 8);
     int easing = easing_from(L, 9);
-    if (!s->ext || !s->ext->set_matrix || !s->ext->set_matrix(t, m, duration, easing))
-        luaL_error(L, TXT_U8_BAD_MATRIX);
+    if (!s->ext || !s->ext->set_matrix || !s->ext->set_matrix(t, m, duration, easing)) luaL_error(L, TXT_U8_BAD_MATRIX);
     return follower_self(L);
 }
 
 static int follower_set_transform(lua_State *L)
 {
-    const double rad = 3.14159265358979323846 / 180.0;
     Script *s;
     void *t = follower_target(L, &s);
     luaL_checktype(L, 2, LUA_TTABLE);
     if (!t) return follower_self(L);
-    double sx = opt_number(L, 2, "sx", -8, 8, 1), sy = opt_number(L, 2, "sy", -8, 8, 1);
-    double a = opt_number(L, 2, "angle", -3600, 3600, 0) * rad;
-    double tkx = tan(opt_number(L, 2, "kx", -80, 80, 0) * rad);
-    double tky = tan(opt_number(L, 2, "ky", -80, 80, 0) * rad);
-    double tx = opt_number(L, 2, "tx", -4096, 4096, 0), ty = opt_number(L, 2, "ty", -4096, 4096, 0);
-    double x, y;
-    int w, h;
-    s->ops->get_rect(t, &x, &y, &w, &h);
-    double gw = w, gh = h;
-    const char *cur = NULL;
-    int frame = 0, frames = 0;
-    ScriptClipInfo ci;
-    if (s->ext && s->ext->get_frame && s->ext->clip_info) {
-        s->ext->get_frame(t, &cur, &frame, &frames);
-        if (cur && s->ext->clip_info(t, cur, &ci) && ci.w > 0 && ci.h > 0) {
-            gw = ci.w;
-            gh = ci.h;
-        }
-    }
-    double cx = opt_number(L, 2, "px", -65535, 65535, gw / 2) * w / gw;
-    double cy = opt_number(L, 2, "py", -65535, 65535, gh) * h / gh;
-    double ca = cos(a), sa = sin(a);
-    double k11 = sx, k12 = sx * tky, k21 = sy * tkx, k22 = sy;
-    double m[6];
-    m[0] = k11 * ca - k12 * sa;
-    m[1] = k11 * sa + k12 * ca;
-    m[2] = k21 * ca - k22 * sa;
-    m[3] = k21 * sa + k22 * ca;
-    m[4] = cx + tx - cx * m[0] - cy * m[2];
-    m[5] = cy + ty - cx * m[1] - cy * m[3];
-    double duration = opt_number(L, 2, "duration", 0, 60, 0);
+    double m[6], duration = 0;
     int easing = SEASE_OUT;
-    if (opt_string(L, 2, "easing")) easing = easing_from(L, lua_gettop(L));
+    build_transform_from_table(L, s, t, 2, m, &duration, &easing);
     check_matrix(L, m);
-    if (!s->ext || !s->ext->set_matrix || !s->ext->set_matrix(t, m, duration, easing))
-        luaL_error(L, TXT_U8_BAD_MATRIX);
+    if (!s->ext || !s->ext->set_matrix || !s->ext->set_matrix(t, m, duration, easing)) luaL_error(L, TXT_U8_BAD_MATRIX);
     return follower_self(L);
 }
 
@@ -1922,68 +1954,94 @@ static int follower_tostring(lua_State *L)
     return 1;
 }
 
-static const luaL_Reg follower_methods[] = {
-    {"pos", follower_pos}, {"size", follower_size}, {"center", follower_center}, {"hitbox", follower_hitbox},
-    {"name", follower_name}, {"id", follower_id}, {"paused", follower_paused}, {"hidden", follower_hidden},
-    {"set_pos", follower_set_pos}, {"move", follower_move}, {"set_flip", follower_set_flip},
-    {"set_hitbox", follower_set_hitbox}, {"clip", follower_clip}, {"unload", follower_unload},
-    {"play", follower_play}, {"seek", follower_seek}, {"frame", follower_frame},
-    {"clip_info", follower_clip_info}, {"set_speed", follower_set_speed},
-    {"set_playing", follower_set_playing}, {"set_paused", follower_set_paused},
-    {"set_matrix", follower_set_matrix}, {"set_transform", follower_set_transform},
-    {"reset_transform", follower_reset_transform}, {"set_opacity", follower_set_opacity},
-    {"set_cursor", follower_set_cursor}, {"set_draggable", follower_set_draggable},
-    {"set_clickthrough", follower_set_clickthrough},
-    {"set_locked", follower_set_locked}, {"set_topmost", follower_set_topmost},
-    {"hide", follower_hide}, {"show", follower_show},
-    {NULL, NULL}
-};
+static const luaL_Reg follower_methods[] = {{"pos", follower_pos},
+                                            {"size", follower_size},
+                                            {"center", follower_center},
+                                            {"hitbox", follower_hitbox},
+                                            {"name", follower_name},
+                                            {"id", follower_id},
+                                            {"paused", follower_paused},
+                                            {"hidden", follower_hidden},
+                                            {"set_pos", follower_set_pos},
+                                            {"move", follower_move},
+                                            {"set_flip", follower_set_flip},
+                                            {"set_hitbox", follower_set_hitbox},
+                                            {"clip", follower_clip},
+                                            {"unload", follower_unload},
+                                            {"play", follower_play},
+                                            {"seek", follower_seek},
+                                            {"frame", follower_frame},
+                                            {"clip_info", follower_clip_info},
+                                            {"set_speed", follower_set_speed},
+                                            {"set_playing", follower_set_playing},
+                                            {"set_paused", follower_set_paused},
+                                            {"set_matrix", follower_set_matrix},
+                                            {"set_transform", follower_set_transform},
+                                            {"reset_transform", follower_reset_transform},
+                                            {"set_opacity", follower_set_opacity},
+                                            {"set_cursor", follower_set_cursor},
+                                            {"set_draggable", follower_set_draggable},
+                                            {"set_clickthrough", follower_set_clickthrough},
+                                            {"set_locked", follower_set_locked},
+                                            {"set_topmost", follower_set_topmost},
+                                            {"hide", follower_hide},
+                                            {"show", follower_show},
+                                            {NULL, NULL}};
 
-static int follower_index(lua_State *L)
-{
-    luaL_checkudata(L, 1, FOLLOWER_MT);
-    const char *name = luaL_checkstring(L, 2);
-    for (const luaL_Reg *r = follower_methods; r->name; ++r) {
-        if (strcmp(r->name, name) == 0) {
-            lua_pushcfunction(L, r->func);
-            return 1;
-        }
-    }
-    lua_pushnil(L);
-    return 1;
-}
-
-
-static const luaL_Reg yagp_lib[] = {
-    {"pos", l_pos},         {"set_pos", l_set_pos}, {"move", l_move},
-    {"size", l_size},       {"monitors", l_monitors}, {"monitor", l_monitor},
-    {"monitor_at", l_monitor_at}, {"center", l_center},
-    {"desktop", l_desktop}, {"fits", l_fits},       {"cursor", l_cursor},
-    {"mouse", l_mouse},
-    {"others", l_others},   {"peer", l_peer},       {"overlaps", l_overlaps},
-    {"hitbox", l_hitbox},   {"set_hitbox", l_set_hitbox},
-    {"time", l_time},       {"set_flip", l_set_flip}, {"set_rate", l_set_rate},
-    {"on", l_on},           {"off", l_off},
-    {"after", l_after},     {"every", l_every},     {"cancel", l_cancel},
-    {"clip", l_clip},       {"unload", l_unload},   {"clip_info", l_clip_info},
-    {"play", l_play},       {"seek", l_seek},       {"frame", l_frame},
-    {"set_speed", l_set_speed}, {"set_playing", l_set_playing},
-    {"set_matrix", l_set_matrix}, {"set_transform", l_set_transform},
-    {"reset_transform", l_reset_transform}, {"set_opacity", l_set_opacity},
-    {"set_cursor", l_set_cursor}, {"set_draggable", l_set_draggable},
-    {"set_clickthrough", l_set_clickthrough}, {"set_locked", l_set_locked},
-    {"set_topmost", l_set_topmost}, {"hide", l_hide}, {"show", l_show},
-    {"set_paused", l_set_paused}, {"notify", l_notify},
-    {"follower", l_follower}, {"followers", l_followers},
-    {NULL, NULL}
-};
+static const luaL_Reg yagp_lib[] = {{"pos", l_pos},
+                                    {"set_pos", l_set_pos},
+                                    {"move", l_move},
+                                    {"size", l_size},
+                                    {"monitors", l_monitors},
+                                    {"monitor", l_monitor},
+                                    {"monitor_at", l_monitor_at},
+                                    {"center", l_center},
+                                    {"desktop", l_desktop},
+                                    {"fits", l_fits},
+                                    {"cursor", l_cursor},
+                                    {"mouse", l_mouse},
+                                    {"others", l_others},
+                                    {"peer", l_peer},
+                                    {"overlaps", l_overlaps},
+                                    {"hitbox", l_hitbox},
+                                    {"set_hitbox", l_set_hitbox},
+                                    {"time", l_time},
+                                    {"set_flip", l_set_flip},
+                                    {"set_rate", l_set_rate},
+                                    {"on", l_on},
+                                    {"off", l_off},
+                                    {"after", l_after},
+                                    {"every", l_every},
+                                    {"cancel", l_cancel},
+                                    {"clip", l_clip},
+                                    {"unload", l_unload},
+                                    {"clip_info", l_clip_info},
+                                    {"play", l_play},
+                                    {"seek", l_seek},
+                                    {"frame", l_frame},
+                                    {"set_speed", l_set_speed},
+                                    {"set_playing", l_set_playing},
+                                    {"set_matrix", l_set_matrix},
+                                    {"set_transform", l_set_transform},
+                                    {"reset_transform", l_reset_transform},
+                                    {"set_opacity", l_set_opacity},
+                                    {"set_cursor", l_set_cursor},
+                                    {"set_draggable", l_set_draggable},
+                                    {"set_clickthrough", l_set_clickthrough},
+                                    {"set_locked", l_set_locked},
+                                    {"set_topmost", l_set_topmost},
+                                    {"hide", l_hide},
+                                    {"show", l_show},
+                                    {"set_paused", l_set_paused},
+                                    {"notify", l_notify},
+                                    {"follower", l_follower},
+                                    {"followers", l_followers},
+                                    {NULL, NULL}};
 
 /* The global `log` table (documented as log.info/log.warn/...). */
 static const luaL_Reg log_lib[] = {
-    {"trace", l_log_trace}, {"debug", l_log_debug}, {"info", l_log_info},
-    {"warn", l_log_warn},   {"error", l_log_error}, {"fatal", l_log_fatal},
-    {NULL, NULL}
-};
+    {"trace", l_log_trace}, {"debug", l_log_debug}, {"info", l_log_info}, {"warn", l_log_warn},
+    {"error", l_log_error}, {"fatal", l_log_fatal}, {NULL, NULL}};
 
 /* ---- calls into the script ------------------------------------------------ */
 
@@ -1991,19 +2049,23 @@ enum { CALL_PLAIN, CALL_DT, CALL_PEER, CALL_CHUNK, CALL_EVENT, CALL_TIMERS };
 
 typedef struct Call {
     Script *s;
-    const char *fn;          /* Global to call (CALL_PLAIN / DT / PEER). */
+    const char *fn; /* Global to call (CALL_PLAIN / DT / PEER). */
     int kind;
-    double dt;               /* CALL_DT */
-    const ScriptPeer *peer;  /* CALL_PEER; CALL_EVENT for peer events */
+    double dt; /* CALL_DT */
+    const ScriptPeer *peer; /* CALL_PEER; CALL_EVENT for peer events */
     /* CALL_EVENT */
     int ev;
-    const ScriptInput *in;   /* Input events. */
-    bool handled;            /* Out: a handler stopped the routed event. */
-    int cx, cy;              /* cursor */
+    const char *host_name, *host_data;
+    const ScriptInput *in; /* Input events. */
+    bool handled; /* Out: a handler stopped the routed event. */
+    int cx, cy; /* cursor */
     bool cvalid;
-    const char *clip;        /* frame / clip_end */
+    int start_idx; /* Pre-filtered start handler index (SEV_CURSOR), or -1. */
+    bool first_has_near; /* Pre-computed e.near presence for start_idx. */
+    bool first_near; /* Pre-computed e.near value for start_idx. */
+    const char *clip; /* frame / clip_end */
     int frame;
-    double now;              /* CALL_TIMERS */
+    double now; /* CALL_TIMERS */
 } Call;
 
 /* Pushes the global `name` without metamethods. A strict-mode script
@@ -2024,10 +2086,14 @@ static int raw_global(lua_State *L, const char *name)
 static const char *button_name(int b)
 {
     switch (b) {
-    case SBTN_LEFT: return "left";
-    case SBTN_RIGHT: return "right";
-    case SBTN_MIDDLE: return "middle";
-    default: return NULL;
+    case SBTN_LEFT:
+        return "left";
+    case SBTN_RIGHT:
+        return "right";
+    case SBTN_MIDDLE:
+        return "middle";
+    default:
+        return NULL;
     }
 }
 
@@ -2050,8 +2116,10 @@ static void push_event_table(lua_State *L, int ev)
 static void fill_input(lua_State *L, int t, const ScriptInput *in)
 {
     const char *b = button_name(in->button);
-    if (b) lua_pushstring(L, b);
-    else lua_pushnil(L);
+    if (b)
+        lua_pushstring(L, b);
+    else
+        lua_pushnil(L);
     lua_setfield(L, t, "button");
     set_int(L, t, "x", in->x);
     set_int(L, t, "y", in->y);
@@ -2079,73 +2147,86 @@ static void self_center(Script *s, double *cx, double *cy)
     *cy = y + dy + hh / 2.0;
 }
 
-/* Per-handler filter. Returns false to skip entry (on top of the stack). May
- * update the entry's filter state and the event table at arg. */
-static bool accept(lua_State *L, Script *s, const Call *c, int arg)
+/* Pure-C filter for SEV_CURSOR handlers so rejected cursor moves skip Lua
+ * entirely. Updates the handler's rate / radius / min_move state in place. */
+static bool accept_cursor_handler(Script *s, ScriptHandler *h, int cx_in, int cy_in, bool *has_near, bool *near_val)
 {
-    int e = lua_gettop(L);
-    switch (c->ev) {
-    case SEV_CURSOR: {
-        double rate = get_num(L, e, "rate", 0), radius = get_num(L, e, "radius", 0);
-        if (rate > 0) {
-            double now = script_now(s);
-            if (now - get_num(L, e, "lt", -1e9) < 1.0 / rate) return false;
-            set_num(L, e, "lt", now);
-        }
-        if (radius > 0) {
-            double cx, cy;
-            self_center(s, &cx, &cy);
-            double dx = c->cx - cx, dy = c->cy - cy;
-            bool near_now = dx * dx + dy * dy <= radius * radius;
-            lua_getfield(L, e, "near");
-            bool known = !lua_isnil(L, -1), was = lua_toboolean(L, -1);
-            lua_pop(L, 1);
-            if (known && was == near_now) return false;
-            if (!known && !near_now) { /* Starting outside: nothing to report yet. */
-                set_bool(L, e, "near", false);
-                return false;
-            }
-            set_bool(L, e, "near", near_now);
-            set_bool(L, arg, "near", near_now);
-            return true;
-        }
-        double min_move = get_num(L, e, "min_move", 0);
-        if (min_move > 0) {
-            double lx = get_num(L, e, "lx", -1e18), ly = get_num(L, e, "ly", -1e18);
-            double dx = c->cx - lx, dy = c->cy - ly;
-            if (dx * dx + dy * dy < min_move * min_move) return false;
-            set_num(L, e, "lx", c->cx);
-            set_num(L, e, "ly", c->cy);
-        }
-        lua_pushnil(L);
-        lua_setfield(L, arg, "near");
-        return true;
+    *has_near = false;
+    *near_val = false;
+    if (h->rate > 0) {
+        double now = script_now(s);
+        if (now - h->last_time < 1.0 / h->rate) return false;
+        h->last_time = now;
     }
-    case SEV_PEER_MOVED: case SEV_PEER_ADDED: case SEV_PEER_REMOVED:
-    case SEV_COLLIDE: case SEV_SEPARATE: {
-        double want = get_num(L, e, "peer", 0);
-        if (want > 0 && (int)want != c->peer->id) return false;
-        double radius = get_num(L, e, "radius", 0);
-        if (radius > 0 && c->ev != SEV_PEER_REMOVED) {
-            double cx, cy;
-            self_center(s, &cx, &cy);
-            double dx = c->peer->hx + c->peer->hw / 2.0 - cx, dy = c->peer->hy + c->peer->hh / 2.0 - cy;
-            if (dx * dx + dy * dy > radius * radius) return false;
-        }
-        return true;
-    }
-    case SEV_FRAME: case SEV_CLIP_END: {
-        if (lua_getfield(L, e, "clip") == LUA_TSTRING && strcmp(lua_tostring(L, -1), c->clip) != 0) {
-            lua_pop(L, 1);
+    if (h->radius > 0) {
+        double cx, cy;
+        self_center(s, &cx, &cy);
+        double dx = cx_in - cx, dy = cy_in - cy;
+        bool near_now = dx * dx + dy * dy <= h->radius * h->radius;
+        if (h->near_known && h->near_state == near_now) return false;
+        if (!h->near_known && !near_now) { /* Starting outside: nothing to report yet. */
+            h->near_known = true;
+            h->near_state = false;
             return false;
         }
-        lua_pop(L, 1);
-        if (c->ev == SEV_FRAME && lua_getfield(L, e, "frames") == LUA_TTABLE) {
+        h->near_known = true;
+        h->near_state = near_now;
+        *has_near = true;
+        *near_val = near_now;
+        return true;
+    }
+    if (h->min_move > 0) {
+        if (h->has_last_xy) {
+            double dx = cx_in - h->last_x, dy = cy_in - h->last_y;
+            if (dx * dx + dy * dy < h->min_move * h->min_move) return false;
+        }
+        h->has_last_xy = true;
+        h->last_x = cx_in;
+        h->last_y = cy_in;
+    }
+    return true;
+}
+
+/* Per-handler filter for all event types. Updates e.near for cursor events
+ * when accepted; returns false to skip invoking h. */
+static bool accept_handler(lua_State *L, Script *s, ScriptHandler *h, const Call *c, int arg)
+{
+    switch (c->ev) {
+    case SEV_CURSOR: {
+        bool has_near = false, near_val = false;
+        if (!accept_cursor_handler(s, h, c->cx, c->cy, &has_near, &near_val)) return false;
+        if (has_near) {
+            set_bool(L, arg, "near", near_val);
+        } else {
+            lua_pushnil(L);
+            lua_setfield(L, arg, "near");
+        }
+        return true;
+    }
+    case SEV_PEER_MOVED:
+    case SEV_PEER_ADDED:
+    case SEV_PEER_REMOVED:
+    case SEV_COLLIDE:
+    case SEV_SEPARATE: {
+        if (h->peer_id > 0 && h->peer_id != c->peer->id) return false;
+        if (h->radius > 0 && c->ev != SEV_PEER_REMOVED) {
+            double cx, cy;
+            self_center(s, &cx, &cy);
+            double dx = c->peer->hx + c->peer->hw / 2.0 - cx;
+            double dy = c->peer->hy + c->peer->hh / 2.0 - cy;
+            if (dx * dx + dy * dy > h->radius * h->radius) return false;
+        }
+        return true;
+    }
+    case SEV_FRAME:
+    case SEV_CLIP_END: {
+        if (h->clip[0] && strcmp(h->clip, c->clip) != 0) return false;
+        if (c->ev == SEV_FRAME && h->frames_ref != LUA_NOREF) {
+            lua_rawgeti(L, LUA_REGISTRYINDEX, h->frames_ref);
             bool hit = lua_rawgeti(L, -1, c->frame) != LUA_TNIL;
             lua_pop(L, 2);
             return hit;
         }
-        if (c->ev == SEV_FRAME) lua_pop(L, 1);
         return true;
     }
     default:
@@ -2165,6 +2246,13 @@ static int push_args(lua_State *L, Call *c, int *arg)
         return 1;
     }
     switch (c->ev) {
+    case SEV_HOST:
+        push_event_table(L, c->ev);
+        lua_pushstring(L, c->host_name);
+        lua_setfield(L, -2, "name");
+        lua_pushstring(L, c->host_data);
+        lua_setfield(L, -2, "data");
+        return 1;
     case SEV_CURSOR:
         push_event_table(L, c->ev);
         *arg = lua_gettop(L);
@@ -2172,7 +2260,11 @@ static int push_args(lua_State *L, Call *c, int *arg)
         set_int(L, *arg, "y", c->cy);
         set_bool(L, *arg, "valid", c->cvalid);
         return 1;
-    case SEV_PEER_MOVED: case SEV_PEER_ADDED: case SEV_PEER_REMOVED: case SEV_COLLIDE: case SEV_SEPARATE:
+    case SEV_PEER_MOVED:
+    case SEV_PEER_ADDED:
+    case SEV_PEER_REMOVED:
+    case SEV_COLLIDE:
+    case SEV_SEPARATE:
         push_peer(L, c->peer);
         return 1;
     case SEV_FRAME:
@@ -2195,29 +2287,37 @@ static void dispatch_event(lua_State *L, Call *c)
     const char *legacy = legacy_name(c->ev);
     if (legacy) {
         if (raw_global(L, legacy) == LUA_TFUNCTION) {
-            for (int i = 1; i <= nargs; ++i) lua_pushvalue(L, base + i);
+            for (int i = 1; i <= nargs; ++i)
+                lua_pushvalue(L, base + i);
             lua_call(L, nargs, 0);
         } else {
             lua_pop(L, 1);
         }
     }
     if (s->handler_count[c->ev] > 0) {
-        push_handler_list(L, c->ev);
-        int list = lua_gettop(L);
-        lua_Integer n = (lua_Integer)lua_rawlen(L, list); /* Handlers added meanwhile wait for the next event. */
+        int n = s->handler_len; /* Handlers added meanwhile wait for the next event. */
+        int start = (c->ev == SEV_CURSOR && c->start_idx >= 0) ? c->start_idx : 0;
         s->depth++;
-        for (lua_Integer i = 1; i <= n; ++i) {
-            lua_rawgeti(L, list, i);
-            if (!lua_istable(L, -1) || get_bool(L, -1, "dead") || !accept(L, s, c, arg)) {
-                lua_settop(L, list);
+        for (int i = start; i < n; ++i) {
+            ScriptHandler *h = &s->handlers[i];
+            if (h->dead || h->ev != c->ev || h->fn_ref == LUA_NOREF) continue;
+            if (c->ev == SEV_CURSOR && i == c->start_idx) {
+                if (c->first_has_near) {
+                    set_bool(L, arg, "near", c->first_near);
+                } else {
+                    lua_pushnil(L);
+                    lua_setfield(L, arg, "near");
+                }
+            } else if (!accept_handler(L, s, h, c, arg)) {
                 continue;
             }
-            lua_getfield(L, -1, "fn");
-            for (int k = 1; k <= nargs; ++k) lua_pushvalue(L, base + k);
+            lua_rawgeti(L, LUA_REGISTRYINDEX, h->fn_ref);
+            for (int k = 1; k <= nargs; ++k)
+                lua_pushvalue(L, base + k);
             lua_call(L, nargs, 1);
             bool routed = c->in && !c->in->passthrough;
             bool handled = routed && (lua_toboolean(L, -1) || (arg && get_bool(L, arg, "handled")));
-            lua_settop(L, list);
+            lua_pop(L, 1);
             if (handled) {
                 c->handled = true;
                 break; /* Like a handled routed event: later handlers do not see it. */
@@ -2226,7 +2326,7 @@ static void dispatch_event(lua_State *L, Call *c)
         s->depth--;
     }
     lua_settop(L, base);
-    compact_handlers(L, s);
+    compact_handlers(s);
 }
 
 /* Runs the timers that were due when the call started, earliest first. A
@@ -2250,7 +2350,8 @@ static void dispatch_timers(lua_State *L, Call *c)
     }
     for (int k = 0; k < n; ++k) {
         int i = 0;
-        while (i < s->timer_count && s->timers[i].id != ids[k]) ++i;
+        while (i < s->timer_count && s->timers[i].id != ids[k])
+            ++i;
         if (i == s->timer_count) continue; /* Cancelled by an earlier callback. */
         Timer *t = &s->timers[i];
         lua_rawgeti(L, LUA_REGISTRYINDEX, t->ref);
@@ -2290,10 +2391,18 @@ static int dispatch(lua_State *L)
     }
     lua_settop(L, 0);
     Script *s = c->s;
-    s->has_update = raw_global(L, "update") == LUA_TFUNCTION;
+    /* Probe update + 4 legacy handler globals using pre-interned keys so
+     * every tick avoids hashing C strings into Lua's string table. */
+    lua_pushglobaltable(L);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, s->global_keys_ref);
+    lua_rawgeti(L, -1, 1);
+    s->has_update = lua_rawget(L, -3) == LUA_TFUNCTION;
+    lua_pop(L, 1);
     s->legacy = 0;
-    for (int i = 0; i < (int)(sizeof(LEGACY_NAMES) / sizeof(LEGACY_NAMES[0])); ++i) {
-        if (raw_global(L, LEGACY_NAMES[i]) == LUA_TFUNCTION) s->legacy |= SEV_BIT(LEGACY_EVENTS[i]);
+    for (int i = 0; i < (int)(sizeof(LEGACY_EVENTS) / sizeof(LEGACY_EVENTS[0])); ++i) {
+        lua_rawgeti(L, -1, i + 2);
+        if (lua_rawget(L, -3) == LUA_TFUNCTION) s->legacy |= SEV_BIT(LEGACY_EVENTS[i]);
+        lua_pop(L, 1);
     }
     lua_settop(L, 0);
     refresh_subs(s);
@@ -2301,8 +2410,8 @@ static int dispatch(lua_State *L)
 }
 
 /* Calls the global fn (if it is a function) with the arguments kind implies. */
-static bool call_global(Script *s, int kind, const char *fn, double dt, const ScriptPeer *peer,
-                        wchar_t *err, size_t err_cap)
+static bool call_global(Script *s, int kind, const char *fn, double dt, const ScriptPeer *peer, wchar_t *err,
+                        size_t err_cap)
 {
     Call c;
     memset(&c, 0, sizeof(c));
@@ -2311,7 +2420,7 @@ static bool call_global(Script *s, int kind, const char *fn, double dt, const Sc
     c.kind = kind;
     c.dt = dt;
     c.peer = peer;
-    lua_pushcfunction(s->L, dispatch);   /* A light C function: no allocation. */
+    lua_pushcfunction(s->L, dispatch); /* A light C function: no allocation. */
     lua_pushlightuserdata(s->L, &c);
     return protected_call(s, 1, err, err_cap);
 }
@@ -2362,12 +2471,26 @@ static int open_sandbox(lua_State *L)
     lua_setglobal(L, "print");
     luaL_newlib(L, log_lib);
     lua_setglobal(L, "log");
+    /* O(1) method table lookup for follower handles instead of linear strcmp. */
     luaL_newmetatable(L, FOLLOWER_MT);
-    lua_pushcfunction(L, follower_index);
+    luaL_newlib(L, follower_methods);
     lua_setfield(L, -2, "__index");
     lua_pushcfunction(L, follower_tostring);
     lua_setfield(L, -2, "__tostring");
     lua_pop(L, 1);
+    /* Pre-intern callback global names checked at the end of every dispatch(). */
+    lua_createtable(L, 5, 0);
+    lua_pushliteral(L, "update");
+    lua_rawseti(L, -2, 1);
+    lua_pushliteral(L, "on_moved");
+    lua_rawseti(L, -2, 2);
+    lua_pushliteral(L, "on_screens_changed");
+    lua_rawseti(L, -2, 3);
+    lua_pushliteral(L, "on_collide");
+    lua_rawseti(L, -2, 4);
+    lua_pushliteral(L, "on_separate");
+    lua_rawseti(L, -2, 5);
+    s->global_keys_ref = luaL_ref(L, LUA_REGISTRYINDEX);
     lua_getglobal(L, "setmetatable");
     lua_pushcclosure(L, l_setmetatable, 1);
     lua_setglobal(L, "setmetatable");
@@ -2381,6 +2504,7 @@ static int open_sandbox(lua_State *L)
     lua_pop(L, 1);
 
     luaL_newlib(L, yagp_lib);
+    if (s->ext && s->ext->extend) s->ext->extend(L, s->ctx);
     lua_pushstring(L, s->name);
     lua_setfield(L, -2, "name");
     lua_pushinteger(L, s->id);
@@ -2389,15 +2513,14 @@ static int open_sandbox(lua_State *L)
     return 0;
 }
 
-Script *script_create(const ScriptHostOps *ops, void *ctx, const char *chunk, size_t len,
-                      const char *chunkname, const char *name, int id, wchar_t *err, size_t err_cap)
+Script *script_create(const ScriptHostOps *ops, void *ctx, const char *chunk, size_t len, const char *chunkname,
+                      const char *name, int id, wchar_t *err, size_t err_cap)
 {
     return script_create_ex(ops, NULL, ctx, chunk, len, chunkname, name, id, err, err_cap);
 }
 
 Script *script_create_ex(const ScriptHostOps *ops, const ScriptHostExtOps *ext, void *ctx, const char *chunk,
-                         size_t len, const char *chunkname, const char *name, int id, wchar_t *err,
-                         size_t err_cap)
+                         size_t len, const char *chunkname, const char *name, int id, wchar_t *err, size_t err_cap)
 {
     if (err && err_cap) err[0] = 0;
     Script *s = (Script *)calloc(1, sizeof(Script));
@@ -2409,6 +2532,7 @@ Script *script_create_ex(const ScriptHostOps *ops, const ScriptHostExtOps *ext, 
     s->ext = ext;
     s->ctx = ctx;
     s->id = id;
+    s->global_keys_ref = LUA_NOREF;
     strncpy_s(s->name, sizeof(s->name), name ? name : "script", _TRUNCATE);
     s->L = lua_newstate(limited_alloc, s);
     if (!s->L) {
@@ -2509,11 +2633,28 @@ bool script_input(Script *s, ScriptEvent ev, const ScriptInput *in, bool *handle
 
 bool script_cursor(Script *s, int x, int y, bool valid, wchar_t *err, size_t err_cap)
 {
+    if (!(s->subs & SEV_BIT(SEV_CURSOR))) return true;
+    /* Pre-filter in pure C: if no cursor handler accepts this movement, return
+     * immediately without entering lua_pcall or touching the Lua VM. */
+    int first = -1;
+    bool has_near = false, near_val = false;
+    for (int i = 0; i < s->handler_len; ++i) {
+        ScriptHandler *h = &s->handlers[i];
+        if (h->dead || h->ev != SEV_CURSOR || h->fn_ref == LUA_NOREF) continue;
+        if (accept_cursor_handler(s, h, x, y, &has_near, &near_val)) {
+            first = i;
+            break;
+        }
+    }
+    if (first < 0) return true;
     Call c;
     memset(&c, 0, sizeof(c));
     c.cx = x;
     c.cy = y;
     c.cvalid = valid;
+    c.start_idx = first;
+    c.first_has_near = has_near;
+    c.first_near = near_val;
     return run_event(s, &c, SEV_CURSOR, err, err_cap);
 }
 
@@ -2523,7 +2664,8 @@ bool script_peer_event(Script *s, ScriptEvent ev, const ScriptPeer *p, wchar_t *
     memset(&c, 0, sizeof(c));
     c.peer = p;
     if (ev != SEV_PEER_MOVED && ev != SEV_PEER_ADDED && ev != SEV_PEER_REMOVED && ev != SEV_COLLIDE &&
-        ev != SEV_SEPARATE) return true;
+        ev != SEV_SEPARATE)
+        return true;
     return run_event(s, &c, ev, err, err_cap);
 }
 
@@ -2537,11 +2679,21 @@ bool script_clip_event(Script *s, ScriptEvent ev, const char *clip, int frame, w
     return run_event(s, &c, ev, err, err_cap);
 }
 
+bool script_host_event(Script *s, const char *name, const char *data, wchar_t *err, size_t cap)
+{
+    Call c = {0};
+    c.host_name = name;
+    c.host_data = data;
+    return run_event(s, &c, SEV_HOST, err, cap);
+}
+
 bool script_plain_event(Script *s, ScriptEvent ev, wchar_t *err, size_t err_cap)
 {
     Call c;
     memset(&c, 0, sizeof(c));
-    if (ev != SEV_MOVED && ev != SEV_SCREENS_CHANGED && ev != SEV_TRANSFORM_END) return true;
+    if (ev != SEV_MOVED && ev != SEV_SCREENS_CHANGED && ev != SEV_TRANSFORM_END &&
+        (ev < SEV_WINDOWS_CHANGED || ev >= SEV_COUNT))
+        return true;
     return run_event(s, &c, ev, err, err_cap);
 }
 

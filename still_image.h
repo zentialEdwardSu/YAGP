@@ -8,11 +8,11 @@
 /* One PNG/JPEG/JPEG image: the source is kept so re-keying/resizing can
  * rebuild the premultiplied BGRA canvas without decoding the file again. */
 typedef struct StillImage {
-    int width, height;      /* Source dimensions. */
-    int out_w, out_h;       /* Current canvas dimensions. */
-    uint8_t *src_rgba;      /* width * height RGBA, source alpha. */
-    uint8_t *bgra;          /* out_w * out_h premultiplied BGRA. */
-    int opaque[4];          /* Source pixel box {l, t, r, b}; empty if fully transparent. */
+    int width, height; /* Source dimensions. */
+    int out_w, out_h; /* Current canvas dimensions. */
+    uint8_t *src_rgba; /* width * height RGBA, source alpha. */
+    uint8_t *bgra; /* out_w * out_h premultiplied BGRA. */
+    int opaque[4]; /* Source pixel box {l, t, r, b}; empty if fully transparent. */
     bool key_enabled;
     uint32_t key_rgb;
     int key_tolerance;

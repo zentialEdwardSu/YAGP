@@ -11,7 +11,7 @@
 /* One line, including the prefix. Longer messages are escaped as far as they
  * fit and closed with "...", so a call can never produce two lines. */
 #define APPLOG_LINE_MAX 4096
-#define APPLOG_MSG_MAX  3072
+#define APPLOG_MSG_MAX 3072
 
 /* Bytes written since logging was enabled, i.e. per session, not per file. */
 #ifndef YAGP_APPLOG_LIMIT
@@ -20,21 +20,24 @@
 
 typedef struct AppLog {
     CRITICAL_SECTION cs;
+    bool cs_ready; /* Critical section initialized once for process lifetime. */
+    bool sink_registered; /* Callback registered once with rxi/log.c. */
     bool initialized;
     bool enabled;
     FILE *fp;
     wchar_t path[MAX_PATH * 2];
     wchar_t path_out[MAX_PATH * 2]; /* Snapshot returned by applog_path(). */
-    wchar_t last_dir[MAX_PATH];
-    int year, month, day;     /* Local date of the open file. */
-    size_t written;           /* Since enable. */
+    wchar_t last_dir[MAX_PATH * 2];
+    wchar_t last_dir_out[MAX_PATH * 2]; /* Snapshot returned by applog_last_dir(). */
+    int year, month, day; /* Local date of the open file. */
+    size_t written; /* Since enable. */
     bool roll_warned;
     void (*stop_cb)(void *);
     void *stop_ctx;
-    bool starting;            /* applog_start is writing its first line. */
+    bool starting; /* applog_start is writing its first line. */
     /* Terminal mirror (--verbose). Inherited handles are not owned. */
     bool console;
-    bool console_attached;    /* This process called AttachConsole. */
+    bool console_attached; /* This process called AttachConsole. */
     HANDLE con_out, con_err;
     DWORD con_out_type, con_err_type;
     bool con_out_owned, con_err_owned;
@@ -63,7 +66,8 @@ const char *applog_u8(const wchar_t *w, char *buf, size_t cap)
     if (WideCharToMultiByte(CP_UTF8, 0, w, -1, buf, (int)cap, NULL, NULL) > 0) return buf;
     /* Pathological input: keep an ASCII approximation rather than nothing. */
     size_t i = 0;
-    for (; w[i] && i + 1 < cap; ++i) buf[i] = w[i] < 0x80 ? (char)w[i] : '?';
+    for (; w[i] && i + 1 < cap; ++i)
+        buf[i] = w[i] < 0x80 ? (char)w[i] : '?';
     buf[i] = 0;
     return buf;
 }
@@ -143,8 +147,9 @@ static void console_write(int level, const char *line)
             wide[n - 1] = L'\r';
             wide[n] = L'\n';
             wide[n + 1] = 0;
+            DWORD wlen = (DWORD)n + 1u;
             DWORD wrote = 0;
-            ok = WriteConsoleW(h, wide, (DWORD)(n + 1), &wrote, NULL) && wrote == (DWORD)(n + 1);
+            ok = WriteConsoleW(h, wide, wlen, &wrote, NULL) && wrote == wlen;
         }
         if (!ok) { /* Maybe the handle is redirected after all. */
             ok = write_all(h, line, len) && write_all(h, "\n", 1);
@@ -168,8 +173,8 @@ static void console_get_stream(DWORD which, bool has_console, HANDLE *out, DWORD
         return;
     }
     if (has_console) {
-        HANDLE h = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                               NULL, OPEN_EXISTING, 0, NULL);
+        HANDLE h =
+            CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
         if (handle_ok(h)) {
             *out = h;
             *type = GetFileType(h);
@@ -290,8 +295,10 @@ static bool build_path(const wchar_t *dir, wchar_t *out, size_t cap, const struc
 {
     size_t n = wcslen(dir);
     const wchar_t *sep = n && (dir[n - 1] == L'\\' || dir[n - 1] == L'/') ? L"" : L"\\";
-    return _snwprintf_s(out, cap, _TRUNCATE, L"%s%s" L"yagp-%04d%02d%02d.log", dir, sep,
-                        tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday) > 0;
+    return _snwprintf_s(out, cap, _TRUNCATE,
+                        L"%s%s"
+                        L"yagp-%04d%02d%02d.log",
+                        dir, sep, tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday) > 0;
 }
 
 /* Opens (creating if needed) the dated file for append. On success the old
@@ -303,8 +310,7 @@ static bool open_for_date(const wchar_t *dir, const struct tm *tm, DWORD *error)
         if (error) *error = ERROR_BUFFER_OVERFLOW;
         return false;
     }
-    HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) {
         if (error) *error = GetLastError();
         return false;
@@ -366,8 +372,16 @@ static void applog_sink(log_Event *ev)
     size_t len = strlen(line);
     if (s.written + len + 1 > (size_t)YAGP_APPLOG_LIMIT) {
         char reason[128];
-        _snprintf_s(reason, sizeof(reason), _TRUNCATE, "logging stopped: %u MiB session limit reached",
-                    (unsigned)(YAGP_APPLOG_LIMIT / (1024u * 1024u)));
+        if ((size_t)YAGP_APPLOG_LIMIT >= 1024u * 1024u) {
+            _snprintf_s(reason, sizeof(reason), _TRUNCATE, "logging stopped: %u MiB session limit reached",
+                        (unsigned)((size_t)YAGP_APPLOG_LIMIT / (1024u * 1024u)));
+        } else if ((size_t)YAGP_APPLOG_LIMIT >= 1024u) {
+            _snprintf_s(reason, sizeof(reason), _TRUNCATE, "logging stopped: %u KiB session limit reached",
+                        (unsigned)((size_t)YAGP_APPLOG_LIMIT / 1024u));
+        } else {
+            _snprintf_s(reason, sizeof(reason), _TRUNCATE, "logging stopped: %u byte session limit reached",
+                        (unsigned)YAGP_APPLOG_LIMIT);
+        }
         stop_locked(reason);
         return;
     }
@@ -381,19 +395,27 @@ static void applog_sink(log_Event *ev)
 static void applog_lock(bool lock, void *udata)
 {
     (void)udata;
-    if (lock) EnterCriticalSection(&s.cs);
-    else LeaveCriticalSection(&s.cs);
+    if (lock)
+        EnterCriticalSection(&s.cs);
+    else
+        LeaveCriticalSection(&s.cs);
 }
 
 void applog_init(void)
 {
     if (s.initialized) return;
-    InitializeCriticalSection(&s.cs);
+    if (!s.cs_ready) {
+        InitializeCriticalSection(&s.cs);
+        s.cs_ready = true;
+    }
     s.initialized = true;
-    log_set_lock(applog_lock, NULL);
-    log_set_quiet(true);
-    log_set_level(LOG_TRACE);
-    log_add_callback(applog_sink, NULL, LOG_TRACE);
+    if (!s.sink_registered) {
+        log_set_lock(applog_lock, NULL);
+        log_set_quiet(true);
+        log_set_level(LOG_TRACE);
+        log_add_callback(applog_sink, NULL, LOG_TRACE);
+        s.sink_registered = true;
+    }
 }
 
 void applog_shutdown(void)
@@ -421,10 +443,8 @@ bool applog_attach_console(void)
     HANDLE std_err = GetStdHandle(STD_ERROR_HANDLE);
     DWORD std_out_type = handle_ok(std_out) ? GetFileType(std_out) : FILE_TYPE_UNKNOWN;
     DWORD std_err_type = handle_ok(std_err) ? GetFileType(std_err) : FILE_TYPE_UNKNOWN;
-    bool out_ready = handle_ok(std_out) &&
-                     (std_out_type == FILE_TYPE_DISK || std_out_type == FILE_TYPE_PIPE);
-    bool err_ready = handle_ok(std_err) &&
-                     (std_err_type == FILE_TYPE_DISK || std_err_type == FILE_TYPE_PIPE);
+    bool out_ready = handle_ok(std_out) && (std_out_type == FILE_TYPE_DISK || std_out_type == FILE_TYPE_PIPE);
+    bool err_ready = handle_ok(std_err) && (std_err_type == FILE_TYPE_DISK || std_err_type == FILE_TYPE_PIPE);
     if ((!out_ready || !err_ready) && !has_console && AttachConsole(ATTACH_PARENT_PROCESS)) {
         has_console = true;
         attached = true;
@@ -499,7 +519,7 @@ bool applog_start(const wchar_t *dir, DWORD *error)
     }
     s.enabled = true;
     s.written = 0;
-    wcscpy_s(s.last_dir, ARRAYSIZE(s.last_dir), dir);
+    wcsncpy_s(s.last_dir, ARRAYSIZE(s.last_dir), dir, _TRUNCATE);
     s.starting = true;
     char u8[MAX_PATH * 8];
     log_info("logging enabled: %s", applog_u8(s.path, u8, sizeof(u8)));
@@ -556,7 +576,11 @@ const wchar_t *applog_path(void)
 
 const wchar_t *applog_last_dir(void)
 {
-    return s.last_dir;
+    if (!s.initialized) return L"";
+    EnterCriticalSection(&s.cs);
+    wcsncpy_s(s.last_dir_out, ARRAYSIZE(s.last_dir_out), s.last_dir, _TRUNCATE);
+    LeaveCriticalSection(&s.cs);
+    return s.last_dir_out;
 }
 
 #ifdef YAGP_APPLOG_TEST

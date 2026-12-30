@@ -4,6 +4,7 @@
 
 #include <windows.h>
 
+#include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -79,37 +80,72 @@ static bool parse_bool(ComposeParser *p, yaml_node_t *n, bool *out)
     return false;
 }
 
-static bool parse_int(ComposeParser *p, yaml_node_t *n, long *out)
+/* Parses a strict base-10 integer scalar directly from UTF-8 without heap
+ * allocation, rejecting leading whitespace, trailing junk, and 32-bit overflow. */
+static bool parse_int(ComposeParser *p, yaml_node_t *n, int *out)
 {
     const char *s = scalar_value(n);
     if (!s || !*s) {
         set_error(p, L"expected an integer");
         return false;
     }
-    wchar_t *w = NULL;
-    if (!to_wide(s, &w)) {
-        set_error(p, L"invalid UTF-8 integer");
-        return false;
-    }
-    wchar_t *end = NULL;
-    long v = wcstol(w, &end, 10);
-    bool ok = end && *end == 0;
-    free(w);
-    if (!ok) {
+    if ((s[0] < '0' || s[0] > '9') && s[0] != '-' && s[0] != '+') {
         set_error(p, L"expected an integer, got '%hs'", s);
         return false;
     }
-    *out = v;
+    errno = 0;
+    char *end = NULL;
+    long long v = strtoll(s, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0') {
+        set_error(p, L"expected an integer, got '%hs'", s);
+        return false;
+    }
+    if (v < INT_MIN || v > INT_MAX) {
+        set_error(p, L"integer out of range: '%hs'", s);
+        return false;
+    }
+    *out = (int)v;
+    return true;
+}
+
+static int hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Strictly parses "#RRGGBB" or "#RGB" (no signs, whitespace, or trailing chars). */
+static bool parse_hex_rgb(const char *s, uint32_t *out)
+{
+    if (!s || s[0] != '#') return false;
+    size_t len = strlen(s);
+    if (len != 4 && len != 7) return false;
+    uint32_t v = 0;
+    for (size_t i = 1; i < len; ++i) {
+        int d = hex_nibble(s[i]);
+        if (d < 0) return false;
+        v = (v << 4) | (uint32_t)d;
+    }
+    if (len == 4) {
+        uint32_t r = (v >> 8) & 0xFu;
+        uint32_t g = (v >> 4) & 0xFu;
+        uint32_t b = v & 0xFu;
+        v = (r * 17u << 16) | (g * 17u << 8) | (b * 17u);
+    }
+    *out = v & 0xFFFFFFu;
     return true;
 }
 
 static bool is_within_root(const wchar_t *root, size_t root_len, const wchar_t *path)
 {
-    return _wcsnicmp(root, path, root_len) == 0;
+    return _wcsnicmp(root, path, root_len) == 0 && path[root_len] != 0;
 }
 
-/* Resolves a relative member path. Rejects absolute paths, drive changes and
- * paths that escape the compose directory. */
+/* Resolves a relative member path. Rejects absolute paths, drive changes,
+ * NTFS alternate data streams (':'), control characters, and paths that escape
+ * the compose directory. */
 static wchar_t *resolve_path(ComposeParser *p, const char *value)
 {
     wchar_t *rel = NULL;
@@ -117,12 +153,17 @@ static wchar_t *resolve_path(ComposeParser *p, const char *value)
         set_error(p, L"path is not valid UTF-8");
         return NULL;
     }
-    if (!*rel || rel[0] == L'\\' || rel[0] == L'/' ||
-        (rel[0] && rel[1] == L':' && ((rel[0] >= L'A' && rel[0] <= L'Z') ||
-                                      (rel[0] >= L'a' && rel[0] <= L'z')))) {
+    if (!*rel || rel[0] == L'\\' || rel[0] == L'/') {
         set_error(p, L"member path must be relative: '%ls'", rel);
         free(rel);
         return NULL;
+    }
+    for (const wchar_t *c = rel; *c; ++c) {
+        if (*c < 32 || *c == L':') {
+            set_error(p, L"member path contains invalid characters: '%ls'", rel);
+            free(rel);
+            return NULL;
+        }
     }
     wchar_t joined[MAX_PATH * 4];
     if (_snwprintf_s(joined, ARRAYSIZE(joined), _TRUNCATE, L"%ls%ls", p->root, rel) <= 0) {
@@ -155,8 +196,7 @@ static yaml_node_t *find_value(ComposeParser *p, yaml_node_t *map, const char *k
 {
     *found = false;
     if (!map || map->type != YAML_MAPPING_NODE) return NULL;
-    for (yaml_node_pair_t *pair = map->data.mapping.pairs.start;
-         pair < map->data.mapping.pairs.top; ++pair) {
+    for (yaml_node_pair_t *pair = map->data.mapping.pairs.start; pair < map->data.mapping.pairs.top; ++pair) {
         yaml_node_t *k = node_at(p, pair->key);
         if (k && k->type == YAML_SCALAR_NODE && strcmp(scalar_value(k), key) == 0) {
             *found = true;
@@ -168,22 +208,29 @@ static yaml_node_t *find_value(ComposeParser *p, yaml_node_t *map, const char *k
 
 static bool reject_unknown(ComposeParser *p, yaml_node_t *map, const char *const *known, int n)
 {
-    if (!map || map->type != YAML_MAPPING_NODE) return false;
-    for (yaml_node_pair_t *pair = map->data.mapping.pairs.start;
-         pair < map->data.mapping.pairs.top; ++pair) {
+    if (!map || map->type != YAML_MAPPING_NODE) {
+        set_error(p, L"expected a mapping");
+        return false;
+    }
+    for (yaml_node_pair_t *pair = map->data.mapping.pairs.start; pair < map->data.mapping.pairs.top; ++pair) {
         yaml_node_t *k = node_at(p, pair->key);
-        if (!k || k->type != YAML_SCALAR_NODE) return false;
+        if (!k || k->type != YAML_SCALAR_NODE) {
+            set_error(p, L"mapping keys must be strings");
+            return false;
+        }
         for (yaml_node_pair_t *q = map->data.mapping.pairs.start; q < pair; ++q) {
             yaml_node_t *other = node_at(p, q->key);
-            if (other && other->type == YAML_SCALAR_NODE &&
-                strcmp(scalar_value(k), scalar_value(other)) == 0) {
+            if (other && other->type == YAML_SCALAR_NODE && strcmp(scalar_value(k), scalar_value(other)) == 0) {
                 set_error(p, L"duplicate key '%hs'", scalar_value(k));
                 return false;
             }
         }
         bool ok = false;
         for (int i = 0; i < n; ++i)
-            if (strcmp(scalar_value(k), known[i]) == 0) { ok = true; break; }
+            if (strcmp(scalar_value(k), known[i]) == 0) {
+                ok = true;
+                break;
+            }
         if (!ok) {
             set_error(p, L"unknown key '%hs'", scalar_value(k));
             return false;
@@ -196,8 +243,7 @@ static bool is_still_media(const wchar_t *path)
 {
     const wchar_t *dot = wcsrchr(path, L'.');
     if (!dot) return false;
-    return _wcsicmp(dot, L".png") == 0 || _wcsicmp(dot, L".jpg") == 0 ||
-           _wcsicmp(dot, L".jpeg") == 0;
+    return _wcsicmp(dot, L".png") == 0 || _wcsicmp(dot, L".jpg") == 0 || _wcsicmp(dot, L".jpeg") == 0;
 }
 
 static bool is_lua_script(const wchar_t *path)
@@ -208,21 +254,16 @@ static bool is_lua_script(const wchar_t *path)
 
 static bool parse_position(ComposeParser *p, yaml_node_t *n, ComposeMember *m)
 {
-    if (!n || n->type != YAML_SEQUENCE_NODE ||
-        n->data.sequence.items.top - n->data.sequence.items.start != 2) {
+    if (!n || n->type != YAML_SEQUENCE_NODE || n->data.sequence.items.top - n->data.sequence.items.start != 2) {
         set_error(p, L"'position' must be [x, y]");
         return false;
     }
-    long x, y;
+    int x = 0, y = 0;
     yaml_node_t *a = node_at(p, n->data.sequence.items.start[0]);
     yaml_node_t *b = node_at(p, n->data.sequence.items.start[1]);
     if (!parse_int(p, a, &x) || !parse_int(p, b, &y)) return false;
-    if (x < INT_MIN || x > INT_MAX || y < INT_MIN || y > INT_MAX) {
-        set_error(p, L"'position' is out of range");
-        return false;
-    }
-    m->x = (int)x;
-    m->y = (int)y;
+    m->x = x;
+    m->y = y;
     m->has_position = true;
     return true;
 }
@@ -230,56 +271,41 @@ static bool parse_position(ComposeParser *p, yaml_node_t *n, ComposeMember *m)
 static bool parse_key(ComposeParser *p, yaml_node_t *n, ComposeMember *m)
 {
     static const char *const known[] = {"enabled", "color", "tolerance"};
-    if (!n || n->type != YAML_MAPPING_NODE || !reject_unknown(p, n, known, 3)) return false;
+    if (!n || n->type != YAML_MAPPING_NODE) {
+        set_error(p, L"'key' must be a mapping");
+        return false;
+    }
+    if (!reject_unknown(p, n, known, 3)) return false;
     bool found;
     yaml_node_t *v = find_value(p, n, "enabled", &found);
     if (found && !parse_bool(p, v, &m->key_enabled)) return false;
     v = find_value(p, n, "color", &found);
     if (found) {
         const char *s = scalar_value(v);
-        wchar_t *w = NULL;
-        if (!s || !to_wide(s, &w) || (wcslen(w) != 7 && wcslen(w) != 4) || w[0] != L'#') {
-            free(w);
-            set_error(p, L"'key.color' must be #RRGGBB");
+        uint32_t rgb = 0;
+        if (!parse_hex_rgb(s, &rgb)) {
+            set_error(p, L"'key.color' must be #RRGGBB or #RGB");
             return false;
         }
-        unsigned rgb = 0;
-        bool ok = true;
-        if (wcslen(w) == 7) {
-            ok = swscanf_s(w + 1, L"%6x", &rgb) == 1;
-        } else {
-            unsigned short r, g, b;
-            ok = swscanf_s(w + 1, L"%1hx%1hx%1hx", &r, &g, &b) == 3;
-            if (ok) rgb = ((unsigned)r << 20) | ((unsigned)r << 16) |
-                          ((unsigned)g << 12) | ((unsigned)g << 8) |
-                          ((unsigned)b << 4) | (unsigned)b;
-        }
-        free(w);
-        if (!ok) {
-            set_error(p, L"'key.color' must be #RRGGBB");
-            return false;
-        }
-        m->key_rgb = rgb & 0xFFFFFF;
+        m->key_rgb = rgb;
     }
     v = find_value(p, n, "tolerance", &found);
     if (found) {
-        long t;
+        int t = 0;
         if (!parse_int(p, v, &t)) return false;
         if (t < 0 || t > 255) {
             set_error(p, L"'key.tolerance' must be 0..255");
             return false;
         }
-        m->key_tolerance = (int)t;
+        m->key_tolerance = t;
     }
     return true;
 }
 
 static bool parse_member(ComposeParser *p, yaml_node_t *n, ComposeMember *m)
 {
-    static const char *const known[] = {
-        "media", "script", "position", "scale", "paused", "hidden",
-        "topmost", "locked", "clickthrough", "key", "leader"
-    };
+    static const char *const known[] = {"media",   "script", "position",     "scale", "paused", "hidden",
+                                        "topmost", "locked", "clickthrough", "key",   "leader"};
     if (!n || n->type != YAML_MAPPING_NODE) {
         set_error(p, L"each member must be a mapping");
         return false;
@@ -328,17 +354,23 @@ static bool parse_member(ComposeParser *p, yaml_node_t *n, ComposeMember *m)
     if (found && !parse_position(p, v, m)) return false;
     v = find_value(p, n, "scale", &found);
     if (found) {
-        long scale;
+        int scale = 0;
         if (!parse_int(p, v, &scale)) return false;
         if (scale < 5 || scale > 250) {
             set_error(p, L"'scale' must be 5..250");
             return false;
         }
-        m->scale_pct = (int)scale;
+        m->scale_pct = scale;
     }
-    struct { const char *name; bool *out; } flags[] = {
-        {"paused", &m->paused}, {"hidden", &m->hidden}, {"topmost", &m->topmost},
-        {"locked", &m->locked}, {"clickthrough", &m->clickthrough},
+    struct {
+        const char *name;
+        bool *out;
+    } flags[] = {
+        {"paused", &m->paused},
+        {"hidden", &m->hidden},
+        {"topmost", &m->topmost},
+        {"locked", &m->locked},
+        {"clickthrough", &m->clickthrough},
     };
     for (size_t i = 0; i < ARRAYSIZE(flags); ++i) {
         v = find_value(p, n, flags[i].name, &found);
@@ -387,10 +419,13 @@ static bool parse_members(ComposeParser *p, yaml_node_t *n)
     return true;
 }
 
+/* Resolves each member's `leader` media reference to its index in members[]
+ * and enforces the single-level leader/follower invariant in O(N). */
 static bool resolve_leaders(ComposeParser *p, yaml_node_t *members)
 {
     for (int i = 0; i < p->out->count; ++i) {
         yaml_node_t *mn = node_at(p, members->data.sequence.items.start[i]);
+        p->line = mn ? (int)mn->start_mark.line + 1 : 0;
         bool found;
         yaml_node_t *v = find_value(p, mn, "leader", &found);
         if (!found) continue;
@@ -403,7 +438,10 @@ static bool resolve_leaders(ComposeParser *p, yaml_node_t *members)
         if (!leader_path) return false;
         int target = -1;
         for (int j = 0; j < p->out->count; ++j)
-            if (_wcsicmp(p->out->members[j].media, leader_path) == 0) { target = j; break; }
+            if (_wcsicmp(p->out->members[j].media, leader_path) == 0) {
+                target = j;
+                break;
+            }
         if (target < 0) {
             set_error(p, L"leader is not listed in members: '%ls'", leader_path);
             free(leader_path);
@@ -418,12 +456,12 @@ static bool resolve_leaders(ComposeParser *p, yaml_node_t *members)
         p->out->members[i].leader_index = target;
     }
     for (int i = 0; i < p->out->count; ++i) {
-        if (p->out->members[i].leader_index < 0) continue;
-        for (int j = 0; j < p->out->count; ++j) {
-            if (p->out->members[j].leader_index == i) {
-                set_error(p, L"only one leader/follower level is allowed");
-                return false;
-            }
+        int leader = p->out->members[i].leader_index;
+        if (leader >= 0 && p->out->members[leader].leader_index >= 0) {
+            yaml_node_t *mn = node_at(p, members->data.sequence.items.start[i]);
+            p->line = mn ? (int)mn->start_mark.line + 1 : 0;
+            set_error(p, L"only one leader/follower level is allowed");
+            return false;
         }
     }
     return true;
@@ -498,10 +536,14 @@ bool compose_parse_file(const wchar_t *path, ComposeDoc *out, wchar_t *err, size
     if (!reject_unknown(&p, root, known, (int)ARRAYSIZE(known))) goto fail;
     bool found;
     yaml_node_t *v = find_value(&p, root, "version", &found);
-    long version = 0;
-    if (!found || !parse_int(&p, v, &version) || version != 1) {
-        if (!found) set_error(&p, L"missing 'version'");
-        else if (version != 1) set_error(&p, L"unsupported version (expected 1)");
+    int version = 0;
+    if (!found) {
+        set_error(&p, L"missing 'version'");
+        goto fail;
+    }
+    if (!parse_int(&p, v, &version)) goto fail;
+    if (version != 1) {
+        set_error(&p, L"unsupported version (expected 1)");
         goto fail;
     }
     v = find_value(&p, root, "name", &found);

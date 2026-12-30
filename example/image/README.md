@@ -11,7 +11,7 @@
 运行方式：
 
 1. 托盘 →“添加媒体…”，选择这两张图；或运行
-   `yagp.exe example\image\pet.png example\image\photo.jpg`。
+   `yagp_cli.exe example\image\pet.png example\image\photo.jpg`。
 2. 观察两张图移动/变换；右键菜单里的“暂停”对图片灰显。
 3. 图片仍可缩放、色键、隐藏、分组和绑定脚本；`play`、`seek`、`clip`、`set_speed` 等接口返回“没有动画”。
 
@@ -30,7 +30,7 @@ Use `pet.png` and `photo.jpg` as still-image pets:
 How to run:
 
 1. Tray → "Add media…" and select both files, or run
-   `yagp.exe example\image\pet.png example\image\photo.jpg`.
+   `yagp_cli.exe example\image\pet.png example\image\photo.jpg`.
 2. Watch them move and transform. The Pause menu item is greyed out for images.
 3. Images still support scale, colour key, hiding, groups and scripts; `play`,
    `seek`, `clip`, `set_speed` and related calls report "no animation".

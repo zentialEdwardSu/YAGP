@@ -8,14 +8,14 @@
  * once when it starts (on_collide) and once when it ends (on_separate).
  * Pure logic, no windows: the host passes one box per overlay each update. */
 typedef struct ContactBox {
-    int id;                 /* Stable per overlay, non-negative. */
-    int l, t, r, b;         /* [l, r) x [t, b) in physical pixels. */
+    int id; /* Stable per overlay, non-negative. */
+    int l, t, r, b; /* [l, r) x [t, b) in physical pixels. */
 } ContactBox;
 
 typedef struct Contacts {
-    uint64_t *pairs;        /* Sorted keys (lo id << 32 | hi id) overlapping last time. */
+    uint64_t *pairs; /* Sorted keys (lo id << 32 | hi id) overlapping last time. */
     int n, cap;
-    uint64_t *spare;        /* Reused for the next update's set (swapped with pairs). */
+    uint64_t *spare; /* Reused for the next update's set (swapped with pairs). */
     int spare_cap;
 } Contacts;
 
@@ -35,8 +35,7 @@ void contacts_free(Contacts *c);
  * right/bottom edge rounded up, so no visible pixel is cut off, then mirrored
  * when flip_x. An empty box (fully transparent GIF, or none known) yields the
  * whole window. */
-void hitbox_in_window(const int box[4], int gif_w, int gif_h, int win_w, int win_h, bool flip_x,
-                      int out[4]);
+void hitbox_in_window(const int box[4], int gif_w, int gif_h, int win_w, int win_h, bool flip_x, int out[4]);
 
 /* Shared with script.c so yagp.overlaps() and on_collide agree. */
 static inline bool contacts_overlap(int al, int at, int ar, int ab, int bl, int bt, int br, int bb)

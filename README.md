@@ -2,22 +2,32 @@
 
 中文 | [English](README_en.md)
 
-YAGP把 GIF 动画显示成无边框、背景透明的桌面挂件，不占任务栏，也不出现在 Alt+Tab 里。程序常驻托盘，完全不用 GDI、UpdateLayeredWindow、SDL，也不编译着色器：
+YAGP 把 GIF、PNG 和 JPEG 显示成无边框的透明桌面挂件，不占任务栏，也不出现在 Alt+Tab 里。动画通过 DirectComposition 合成。
 
 `giflib LZW 解码 -> 预乘 BGRA 画布（CPU） -> UpdateSubresource 写入交换链后缓冲区 -> 合成交换链 -> DirectComposition visual -> DWM`
 
 每个 GIF 还可以绑定一个沙箱化的 Lua 脚本，让它在桌面上移动：左右巡逻、随机游走、碰边反弹、跟随或躲避鼠标，也可以自己写。完整支持多显示器。
 
+## 桌宠引擎
+
+`yagp_cli.exe` 提供命令行和托盘。`libyagp` 可以静态或动态链接到其他 Windows 程序，在宿主进程里创建独立的透明桌宠窗口。宿主负责消息循环和更新时机。Lua 根据宿主事件、应用窗口、时间、媒体播放状态和音频峰值决定角色行为。
+
+ABI v2 的 `yagp_load` 和 `yagp_load_compose` 直接接收角色数据和成员数组。可用 `yagp_read_file`、`yagp_parse_compose` 准备对象，也可用 `yagp_load_file`、`yagp_load_compose_file` 一步加载文件。从 v1 升级需要重新编译宿主。
+
+C 端角色 ID 与 Lua 的 `yagp.id` 一致，有效期为本次引擎运行。需要跨启动存档的宿主应在加载前通过 `yagp_set_storage_resolver` 提供稳定的存储 ID。
+
+[嵌入指南和 Lua 接口](docs/embedding.md) · [公开 C 头文件](include/yagp.h) · [最小宿主](example/host.c) · [窗沿示例](example/legacy-demo/desktop.lua)
+
 ## 编译
 
-需要 Windows 10/11、Visual Studio 2022 及以上（MSVC）、CMake 3.25 及以上。giflib 5.2.2、Lua 5.4.7、rxi/log.c 和 libyaml 0.2.5（均为 MIT 许可）在配置阶段通过 `FetchContent` 下载，并校验 SHA-256（log.c 固定到提交 `f9ea349`）。离线编译时传入 `-DFETCHCONTENT_SOURCE_DIR_GIFLIB=<目录>`、`-DFETCHCONTENT_SOURCE_DIR_LUA=<目录>`、`-DFETCHCONTENT_SOURCE_DIR_RXILOG=<含 src/log.c 的目录>` 和 `-DFETCHCONTENT_SOURCE_DIR_YAML=<目录>`。stb_image v2.30 以单头文件内置在 `third_party/stb_image.h`（MIT/公共领域），不需要下载。
+需要 Windows 10/11、Visual Studio 2022 及以上（MSVC、C++20 和含 C++/WinRT 的 Windows SDK）、CMake 3.25 及以上。giflib 5.2.2、Lua 5.4.7、rxi/log.c 和 libyaml 0.2.5（均为 MIT 许可）在配置阶段通过 `FetchContent` 下载，并校验 SHA-256（log.c 固定到提交 `f9ea349`）。离线编译时传入 `-DFETCHCONTENT_SOURCE_DIR_GIFLIB=<目录>`、`-DFETCHCONTENT_SOURCE_DIR_LUA=<目录>`、`-DFETCHCONTENT_SOURCE_DIR_RXILOG=<含 src/log.c 的目录>` 和 `-DFETCHCONTENT_SOURCE_DIR_YAML=<目录>`。stb_image v2.30 以单头文件内置在 `third_party/stb_image.h`（MIT/公共领域），不需要下载。
 
 在任意终端里执行即可，不需要 VS 开发者终端：
 
 ```powershell
 cmake --preset release            # Visual Studio 生成器，x64，输出到 out\
-cmake --build --preset release    # 编译 yagp、script_test、log_test、gif_dump、image_dump、group_test、compose_test、config_test
-.\out\Release\yagp.exe [file.gif ...]
+cmake --build --preset release
+.\out\Release\yagp_cli.exe [file.gif | file.png | file.jpg | file.compose ...]
 ```
 
 生成的 exe 不依赖其他文件：静态链接 CRT，图标和 Lua 预设都嵌在 exe 里。
@@ -52,7 +62,7 @@ python tools/make_icon.py    # 需要 Pillow；改脚本里的 RADIUS 可调整�
 - 色键抠图：输入十六进制颜色（`#00FF00`、`00ff00`、`#0F0`）和每通道容差（0–255，默认 16），或者直接取第一帧左上角像素的颜色。匹配的像素在合成时变为透明。
 - 未锁定时，可以用鼠标左键拖动 GIF。
 - 开启鼠标穿透的 GIF 不响应鼠标，可以在托盘菜单里对应 GIF 的子菜单中关闭。
-- 再次运行 `yagp.exe file.gif` 会把文件添加到已经在运行的实例中。
+- 再次运行 `yagp_cli.exe file.gif` 会把文件添加到已经在运行的实例中。
 - "开机自启动"会写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YAGP`（仅当前用户，不需要管理员权限）。只有当这一项指向当前运行的 exe 时才显示为勾选。开机启动时不弹通知。
 - 状态保存在 `%APPDATA%\YAGP\config.txt`（1 秒防抖，退出时也会保存），包括每个媒体的脚本、分组和领导者/跟随者关系。配置格式为 v4，旧版 v1–v3 会自动读取。"删除配置数据"会删除 `%APPDATA%\YAGP`、`%LOCALAPPDATA%\YAGP` 中的帧缓存和开机自启动项，之后直到下次启动都不再保存。你自己的 `.lua` 文件不会被删除。
 - "启用日志记录…"会让你选一个文件夹，日志追加到 `<文件夹>\yagp-YYYYMMDD.log`。再次点击"停止日志记录"会写入最后一行并关闭文件。开关和文件夹都只在本次运行有效，不会保存，每次启用都要重新选择。启用期间跨过午夜时，后续日志写入同一文件夹下新日期的文件。每次启用最多写 16 MB，达到后自动停止并弹出托盘通知。日志措辞固定为英文；文件名、路径和脚本消息按原样以 UTF-8 字节保存。
@@ -60,9 +70,9 @@ python tools/make_icon.py    # 需要 Pillow；改脚本里的 RADIUS 可调整�
 ### 从终端运行
 
 ```powershell
-.\out\Release\yagp.exe --verbose
-.\out\Release\yagp.exe -v .\example\legacy-demo\main.gif
-.\out\Release\yagp.exe --verbose > yagp.log 2> yagp.err
+.\out\Release\yagp_cli.exe --verbose
+.\out\Release\yagp_cli.exe -v .\example\legacy-demo\main.gif
+.\out\Release\yagp_cli.exe --verbose > yagp.log 2> yagp.err
 ```
 
 `--verbose`/`-v` 会把之后所有日志行同时写到启动它的终端；不需要在托盘里启用日志记录，也不会创建日志文件。行格式与文件日志一致（时间戳、级别、来源、消息）：`TRACE`/`DEBUG`/`INFO` 走 stdout，`WARN`/`ERROR`/`FATAL` 走 stderr。重定向到文件或管道时写入 UTF-8 行；直接写控制台时使用 `WriteConsoleW`。
@@ -73,6 +83,16 @@ python tools/make_icon.py    # 需要 Pillow；改脚本里的 RADIUS 可调整�
 - `--pick` 辅助进程不产生终端日志。
 
 ## 示例
+
+用托盘程序或独立宿主运行同一个角色。宿主默认 30 秒退出，下面的参数将时长设为 12 秒。选用其中一个命令即可。
+
+```powershell
+.\out\Release\yagp_cli.exe .\example\legacy-demo\desktop.compose
+.\out\Release\yagp_cli.exe --preview-ms 12000 .\example\legacy-demo\desktop.compose
+.\out\Release\yagp_host.exe .\example\legacy-demo\desktop.compose 12000
+```
+
+使用 `--preview-ms 12000` 可单独预览 12 秒，自动退出，跳过托盘、单实例转发、配置和磁盘缓存。在角色的脚本菜单中可重新加载脚本、预览已加载的动画，或打开碰撞框。升级时保留原配置目录。若开机启动项精确指向同目录旧版程序，首次运行新版会将其更新到新文件名。
 
 `example/` 下有新特性的独立 demo：
 
@@ -157,7 +177,7 @@ members:
 | `yagp.set_flip(bool)` | 水平镜像 |
 | `yagp.set_rate(hz)` | 每秒调用 `update` 的次数，1–144，默认 60 |
 | `yagp.name` | GIF 文件名 |
-| `yagp.id` | 这个 GIF 的编号，本次运行内唯一，重启后会变 |
+| `yagp.id` | 与 C 端角色 ID 相同，本次运行内唯一，重启后可能复用 |
 | `yagp.others()` | 其他所有媒体：`{ {id, name, x, y, w, h, hx, hy, hw, hh, cx, cy, vx, vy, scripted, paused, still, follower, leader, leader_id}, ... }`，包括没有脚本和已暂停的。`x, y, w, h` 是窗口，`hx, hy, hw, hh` 是可见区域，`cx, cy` 是可见区域的中心。`vx`、`vy` 是上一次 tick 的速度（像素/秒），不在运动时为 0。`still` 表示静态图，`follower` 表示是从，`leader` 表示有从 |
 | `yagp.peer(id)` | 某一个 GIF 的信息表，不存在时为 nil |
 | `yagp.overlaps([x, y [, w, h]])` | 可见区域与自己重叠的其他 GIF 列表。不传参数时按当前位置算，传 x、y 时按窗口移到那里算，显式传 w、h 时用 x、y 处的这个矩形。只是边贴着边不算重叠 |
@@ -215,7 +235,7 @@ end
 
 ## 设计说明
 
-- 文件对话框在一个短命的辅助进程里运行（`yagp.exe --pick add|replace|script|logdir <id>`，或 `--pick newscript <id> <预设> <文件名>`）。它用 `WM_COPYDATA` 把选中的路径发回后退出。如果在主进程里打开对话框，会加载约 100 个 shell DLL、第三方 shell 扩展和约 20 个线程，而且都不会卸载，托盘进程的私有内存会从 3 MB 涨到 18 MB。用辅助进程后托盘保持在约 3.5 MB。结果带有随机 id，过期或伪造的消息会被忽略。
+- 文件对话框在一个短命的辅助进程里运行（`yagp_cli.exe --pick add|replace|script|logdir <id>`，或 `--pick newscript <id> <预设> <文件名>`）。它用 `WM_COPYDATA` 把选中的路径发回后退出。如果在主进程里打开对话框，会加载约 100 个 shell DLL、第三方 shell 扩展和约 20 个线程，而且都不会卸载，托盘进程的私有内存会从 3 MB 涨到 18 MB。用辅助进程后托盘保持在约 3.5 MB。结果带有随机 id，过期或伪造的消息会被忽略。
 - 日志用 rxi/log.c（固定提交，MIT）提供级别、格式化和回调，再由一个小的策略层（`applog.c`）负责按日期命名的文件、16 MB 会话上限、跨日切换和 `OutputDebugString` 镜像。rxi 的锁钩子是一把临界区，所以帧缓存工作线程和 UI 线程不会写出交错的行。输出回调把 CR/LF 转义，保证一次调用只产生一行，并把单行限制在 4096 字节。日志关闭时不打开文件、不写盘，只有调试器镜像还在。
 - 缩放滑块是自绘的小控件，没用 comctl32 的 Trackbar。
 - 所有挂件共用一个 D3D11 设备和一个 DirectComposition 设备，每个挂件只占一个双缓冲的 flip 模型合成交换链。
@@ -231,11 +251,11 @@ end
 - GIF 的 alpha 只有 0 和 255，所以对每个像素来说预乘 alpha 和直通 alpha 完全相同。画布直接写进后缓冲区：没有帧纹理，没有着色器，也不依赖 `d3dcompiler`。
 - 放大（100% 及以上）和朝向翻转都是 DComp visual 的变换，用最近邻采样，缓冲区保持原始尺寸，放大不增加内存或 CPU。
 - 缩小（低于 100%）时，画布和交换链直接按显示尺寸建立：合成时每个画布像素只取离它中心最近的源像素，结果和"原尺寸合成后再最近邻缩小"逐像素相同。一个 1000×1000 的 GIF 缩到 20% 时，画布从 3.9 MB 降到 156 KB。拖动缩放滑块时只改 visual 变换做预览，点"确定"后才按新尺寸从第 0 帧重新解码。帧缓存里的变化矩形仍按 GIF 原尺寸存储，播放时换算到画布坐标。
-- 只有一个 UI 线程，阻塞在 `MsgWaitForMultipleObjectsEx` 上，等待一个高精度可等待定时器，定时器设为最早到期的帧或脚本 tick。全部暂停时无限期等待，CPU 占用为 0%。菜单、对话框和拖动会运行自己的嵌套消息循环，这期间由一个 USER 定时器保持动画继续。
+- `yagp_cli` 在 UI 线程使用 `MsgWaitForMultipleObjectsEx` 等待消息、唤醒信号和下一次到期的高精度定时器。菜单、对话框和拖动期间用 USER 定时器维持动画。嵌入宿主通过 `yagp_next_timeout` 获取等待时长，库内无需另建帧定时器。
 - 文件用内存映射读取，循环播放时只把读取位置倒回开头，不重新打开文件。giflib 每帧的 `SavedImages` 记录在每帧后释放，内存保持平稳。
 - 设备丢失（`DXGI_ERROR_DEVICE_REMOVED/RESET`）时会重建设备和所有交换链。GPU 还没恢复时每 2 秒重试一次。
 - 显示器布局（`monitors.c`）有缓存，在 `WM_DISPLAYCHANGE`、`WM_DPICHANGED` 和 `WM_SETTINGCHANGE(SPI_SETWORKAREA)` 时刷新。进程是 PerMonitorV2 的，所以显示器矩形和窗口位置用的是同一套物理像素坐标。
-- `script.c` 只通过一个小的回调表（`ScriptHostOps`）和挂件交互，所以 `script_test` 可以用一个假窗口来驱动它。
+- `script.c` 只通过一个小的回调表（`ScriptHostOps`）和挂件交互，所以 `test_script` 可以用一个假窗口来驱动它。
 - 配置是 Tab 分隔的文本文件，现在是 v3：末尾可选的 `\t<脚本>` 列存放 `builtin:<名称>` 或 `.lua` 路径。v1/v2 文件可以照常读取。旧版程序会把多出的这一列当成 GIF 路径的一部分，从而跳过这个 GIF。
 - `dx11_renderer.cpp` 用 C++ 只是因为 Windows SDK 的 `dcomp.h` 没有 C 接口，其余代码都是 C11。
 
@@ -264,21 +284,14 @@ end
 执行 `cmake --build --preset release` 之后：
 
 ```powershell
-python tests/test_gif_stream.py out\Release\gif_dump.exe   # 需要 Pillow
-python tests/test_frame_cache.py out\Release\gif_dump.exe
-python tests/test_still_image.py out\Release\image_dump.exe
-out\Release\group_test.exe
-out\Release\compose_test.exe
-out\Release\config_test.exe
-out\Release\script_test.exe
-out\Release\log_test.exe
+ctest --preset release  # 媒体测试需要 Python 和 Pillow
 ```
 
-静态图测试用 Pillow 生成 PNG/JPEG，检查 alpha、色键、命中区域、JPEG 解码、损坏文件和尺寸超限拒绝；`script_test` 覆盖 leader/follower 链式 handle、删除后安全失效和静态 follower 的动画接口拒绝。
+静态图测试用 Pillow 生成 PNG/JPEG，检查 alpha、色键、命中区域、JPEG 解码、损坏文件和尺寸超限拒绝；`test_script` 覆盖 leader/follower 链式 handle、删除后安全失效和静态 follower 的动画接口拒绝。
 
 解码测试把合成后的帧和帧延时与 Pillow 的结果对比，覆盖 disposal 1/2/3、隔行扫描、用 `gif_stream_restart` 循环、色键，以及拒绝格式错误的十六进制颜色。它还会把每个用例解码到缩小的画布（一半、五分之一、奇数尺寸 37×29、1×1），与原尺寸参考帧按"取中心最近像素"采样的结果逐像素对比。
 
-`script_test` 用一个假窗口、一个假鼠标和一个假的双显示器布局（尺寸不同、上下错开，中间有空隙）运行 Lua 宿主。它检查：
+`test_script` 用一个假窗口、一个假鼠标和一个假的双显示器布局（尺寸不同、上下错开，中间有空隙）运行 Lua 宿主。它检查：
 
 - 沙箱、指令数和内存限制、错误行号、鼠标 API。
 - 每个预设最多跑 20 万个 tick，始终不离开屏幕、不进入空隙。
@@ -291,7 +304,7 @@ out\Release\log_test.exe
 - 任何脚本都不能让宿主崩溃或卡死：严格模式的 `_G`、内存用满的脚本、非字符串错误、回溯爆炸的模式、`__gc` 终结器、协程内超时。
 - `log` 表和 `yagp.notify` 也覆盖到了：六个级别、参数转换、1024 字节截断标记、每秒 100 行的限流与摘要、通知标题/截断/返回值以及 3 秒节流。
 
-`log_test` 检查文件输出：`yagp-YYYYMMDD.log` 文件名、多次启用的追加语义、行顺序与级别、CR/LF 转义与截断、停止后不再写入、8 KB 测试上限、跨日切换和多线程整行完整性。它还检查 `--verbose` 的终端镜像：stdout/stderr 分流、文件日志关闭时仍输出、detach 后停止。它只写 `%TEMP%`（沙箱隐藏临时目录时退回当前目录），不碰用户配置。
+`test_applog` 检查文件输出：`yagp-YYYYMMDD.log` 文件名、多次启用的追加语义、行顺序与级别、CR/LF 转义与截断、停止后不再写入、8 KB 测试上限、跨日切换和多线程整行完整性。它还检查 `--verbose` 的终端镜像：stdout/stderr 分流、文件日志关闭时仍输出、detach 后停止。它只写 `%TEMP%`（沙箱隐藏临时目录时退回当前目录），不碰用户配置。
 
 ## 已知限制
 
@@ -313,12 +326,13 @@ YAGP 以 MIT 许可证发布，完整文本见 [LICENSE](LICENSE)。
 
 | 组件 | 版本/提交 | 许可证 | 用途 |
 |---|---|---|---|
+| [ConcurrentQueue](https://github.com/cameron314/concurrentqueue/tree/v1.0.5) | v1.0.5 | BSD-2-Clause | Dispatcher |
 | [giflib](https://giflib.sourceforge.net/) | 5.2.2 | MIT（Copyright © 1997 Eric S. Raymond） | GIF/LZW 解码 |
 | [Lua](https://www.lua.org/) | 5.4.7 | MIT（Copyright © 1994–2024 Lua.org, PUC-Rio） | 沙箱脚本运行时；`lstrlib.c` 的模式匹配工作量补丁仍属 Lua |
 | [rxi/log.c](https://github.com/rxi/log.c) | commit `f9ea349` | MIT（Copyright © 2020 rxi） | 日志核心 |
 | [libyaml](https://github.com/yaml/libyaml) | 0.2.5 | MIT（Copyright © 2017-2020 Ingy döt Net；2006-2016 Kirill Simonov） | `.compose` YAML 解析 |
 | [stb_image](https://github.com/nothings/stb) | v2.30（`third_party/stb_image.h`） | MIT / 公共领域（本项目采用 MIT） | PNG/JPG/JPEG 静态图解码 |
 
-完整第三方许可证文本见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。CMake、Python、Pillow 和 Visual Studio/MSVC 只用于构建和测试，不会被链接进 `yagp.exe`，也不随二进制分发。
+完整第三方许可证文本见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。CMake、Python、Pillow 和 Visual Studio/MSVC 只用于构建和测试，不会被链接进 `yagp_cli.exe`，也不随二进制分发。
 
 除上述第三方组件外，本仓库的源代码、脚本、文档和 `example/` 中的演示素材均按 MIT 许可证发布。

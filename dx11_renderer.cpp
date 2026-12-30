@@ -16,7 +16,10 @@ extern "C" {
 
 template <typename T> static void release(T *&p)
 {
-    if (p) { p->Release(); p = nullptr; }
+    if (p) {
+        p->Release();
+        p = nullptr;
+    }
 }
 
 struct RenderDevice {
@@ -36,7 +39,7 @@ struct RenderSurface {
     IDCompositionTarget *target = nullptr;
     IDCompositionVisual *visual = nullptr;
     IDCompositionMatrixTransform *transform = nullptr; /* Created on first use. */
-    IDCompositionEffectGroup *effect = nullptr;        /* Opacity; created on first use. */
+    IDCompositionEffectGroup *effect = nullptr; /* Opacity; created on first use. */
     int width = 0, height = 0;
     /* Flip-sequential keeps buffer contents, and the back buffer holds the
      * frame from two presents ago. A partial update must therefore also cover
@@ -48,14 +51,13 @@ struct RenderSurface {
 
 static bool is_device_loss(HRESULT hr)
 {
-    return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
-           hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+    return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG ||
+           hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
 }
 
 static void note_failure(RenderDevice *dev, HRESULT hr)
 {
-    if (is_device_loss(hr) ||
-        (dev->device && FAILED(dev->device->GetDeviceRemovedReason()))) {
+    if (is_device_loss(hr) || (dev->device && FAILED(dev->device->GetDeviceRemovedReason()))) {
         dev->lost = true;
     }
 }
@@ -66,8 +68,10 @@ extern "C" RenderDevice *render_device_create(void)
     if (!dev) return nullptr;
 
     const D3D_FEATURE_LEVEL levels[] = {
-        D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
-        D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
     };
     /* BGRA support is required for DirectComposition interop. The device is
      * only ever used from the UI thread. */
@@ -81,18 +85,16 @@ extern "C" RenderDevice *render_device_create(void)
 
     HRESULT hr = E_FAIL;
     for (int i = 0; i < ARRAYSIZE(drivers) && FAILED(hr); ++i) {
-        hr = D3D11CreateDevice(nullptr, drivers[i], nullptr, flags,
-            levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, &dev->device, nullptr, &dev->context);
+        hr = D3D11CreateDevice(nullptr, drivers[i], nullptr, flags, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+                               &dev->device, nullptr, &dev->context);
         if (hr == E_INVALIDARG) { /* Pre-11.1 runtime rejects the 11_1 level. */
-            hr = D3D11CreateDevice(nullptr, drivers[i], nullptr, flags,
-                levels + 1, ARRAYSIZE(levels) - 1, D3D11_SDK_VERSION,
-                &dev->device, nullptr, &dev->context);
+            hr = D3D11CreateDevice(nullptr, drivers[i], nullptr, flags, levels + 1, ARRAYSIZE(levels) - 1,
+                                   D3D11_SDK_VERSION, &dev->device, nullptr, &dev->context);
         }
         if (FAILED(hr) && drivers[i] == D3D_DRIVER_TYPE_WARP) {
             log_debug("D3D11 WARP device creation failed (hr=0x%08lX)", (unsigned long)hr);
         } else if (SUCCEEDED(hr)) {
-            log_debug("using %s D3D11 device",
-                      drivers[i] == D3D_DRIVER_TYPE_WARP ? "WARP" : "hardware");
+            log_debug("using %s D3D11 device", drivers[i] == D3D_DRIVER_TYPE_WARP ? "WARP" : "hardware");
         }
     }
     if (FAILED(hr)) {
@@ -155,10 +157,29 @@ extern "C" bool render_device_lost(const RenderDevice *dev)
     return !dev || dev->lost;
 }
 
+#ifdef YAGP_RESOURCE_TEST
+static bool fail_resize, fail_buffer;
+extern "C" void render_test_fault(bool resize, bool buffer)
+{
+    fail_resize = resize;
+    fail_buffer = buffer;
+}
+extern "C" void render_test_drop_buffer(RenderSurface *s)
+{
+    release(s->backbuffer);
+}
+#endif
+
 static bool acquire_backbuffer(RenderSurface *s)
 {
+#ifdef YAGP_RESOURCE_TEST
+    if (fail_buffer) return false;
+#endif
     HRESULT hr = s->swapchain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&s->backbuffer);
-    if (FAILED(hr)) { note_failure(s->dev, hr); return false; }
+    if (FAILED(hr)) {
+        note_failure(s->dev, hr);
+        return false;
+    }
     return true;
 }
 
@@ -228,7 +249,10 @@ extern "C" bool render_surface_present(RenderSurface *s, const uint8_t *bgra)
     s->dev->context->UpdateSubresource(s->backbuffer, 0, nullptr, bgra, (UINT)s->width * 4, 0);
     /* Sync interval 0: frame pacing comes from the GIF timer, not vblank. */
     HRESULT hr = s->swapchain->Present(0, 0);
-    if (FAILED(hr)) { note_failure(s->dev, hr); return false; }
+    if (FAILED(hr)) {
+        note_failure(s->dev, hr);
+        return false;
+    }
     if (s->full_pending > 0) --s->full_pending;
     /* Everything changed: the next partial upload must refresh the whole buffer. */
     s->prev_dirty = {0, 0, s->width, s->height};
@@ -255,7 +279,10 @@ extern "C" bool render_surface_present_dirty(RenderSurface *s, const uint8_t *bg
     const uint8_t *src = bgra + ((size_t)up.top * (size_t)s->width + (size_t)up.left) * 4;
     s->dev->context->UpdateSubresource(s->backbuffer, 0, &box, src, (UINT)s->width * 4, 0);
     HRESULT hr = s->swapchain->Present(0, 0);
-    if (FAILED(hr)) { note_failure(s->dev, hr); return false; }
+    if (FAILED(hr)) {
+        note_failure(s->dev, hr);
+        return false;
+    }
     s->prev_dirty = d;
     return true;
 }
@@ -263,20 +290,39 @@ extern "C" bool render_surface_present_dirty(RenderSurface *s, const uint8_t *bg
 extern "C" bool render_surface_resize(RenderSurface *s, int width, int height)
 {
     if (!s || width <= 0 || height <= 0 || s->dev->lost) return false;
-    if (width == s->width && height == s->height) return true;
-    release(s->backbuffer);
-    s->dev->context->ClearState();
-    HRESULT hr = s->swapchain->ResizeBuffers(0, (UINT)width, (UINT)height, DXGI_FORMAT_UNKNOWN, 0);
-    if (FAILED(hr)) { note_failure(s->dev, hr); return false; }
-    s->width = width;
-    s->height = height;
+    bool resize = width != s->width || height != s->height;
+    if (!resize && s->backbuffer) return true;
+    HRESULT hr = S_OK;
+    if (resize) {
+        release(s->backbuffer);
+        s->dev->context->ClearState();
+#ifdef YAGP_RESOURCE_TEST
+        if (fail_resize)
+            hr = E_FAIL;
+        else
+#endif
+            hr = s->swapchain->ResizeBuffers(0, (UINT)width, (UINT)height, DXGI_FORMAT_UNKNOWN, 0);
+        if (SUCCEEDED(hr)) {
+            s->width = width;
+            s->height = height;
+        } else {
+            note_failure(s->dev, hr);
+        }
+    }
+    /* ResizeBuffers failure leaves the original chain in place. Restore its
+     * buffer for callers that keep the old clip. If even GetBuffer fails, the
+     * engine must rebuild before we can safely upload any more pixels. */
+    if (s->dev->lost || !acquire_backbuffer(s)) {
+        s->dev->lost = true;
+        return false;
+    }
+    s->prev_dirty = {};
     s->full_pending = 2;
-    return acquire_backbuffer(s);
+    return SUCCEEDED(hr);
 }
 
 /* One cubic segment from a to b over duration, then holds b. */
-static IDCompositionAnimation *make_animation(RenderDevice *dev, double a, double b, double duration,
-                                              const double c[4])
+static IDCompositionAnimation *make_animation(RenderDevice *dev, double a, double b, double duration, const double c[4])
 {
     IDCompositionAnimation *anim = nullptr;
     if (FAILED(dev->composition->CreateAnimation(&anim))) return nullptr;
@@ -288,32 +334,48 @@ static IDCompositionAnimation *make_animation(RenderDevice *dev, double a, doubl
     return anim;
 }
 
-extern "C" bool render_surface_set_matrix(RenderSurface *s, const double to[6], const double *from,
-                                          double duration, const double cubic[4])
+extern "C" bool render_surface_set_matrix(RenderSurface *s, const double to[6], const double *from, double duration,
+                                          const double cubic[4])
 {
-    if (!s || s->dev->lost) return false;
+    if (!s || !to || s->dev->lost) return false;
     RenderDevice *dev = s->dev;
     HRESULT hr = S_OK;
     if (!s->transform) {
         hr = dev->composition->CreateMatrixTransform(&s->transform);
         if (SUCCEEDED(hr)) hr = s->visual->SetTransform(s->transform);
-        if (FAILED(hr)) { release(s->transform); note_failure(dev, hr); return false; }
+        if (FAILED(hr)) {
+            release(s->transform);
+            note_failure(dev, hr);
+            return false;
+        }
     }
     if (duration <= 0 || !from || !cubic) {
         D2D_MATRIX_3X2_F m = {};
-        m._11 = (float)to[0]; m._12 = (float)to[1];
-        m._21 = (float)to[2]; m._22 = (float)to[3];
-        m._31 = (float)to[4]; m._32 = (float)to[5];
+        m._11 = (float)to[0];
+        m._12 = (float)to[1];
+        m._21 = (float)to[2];
+        m._22 = (float)to[3];
+        m._31 = (float)to[4];
+        m._32 = (float)to[5];
         hr = s->transform->SetMatrix(m); /* Also replaces any running animation. */
     } else {
         for (int i = 0; i < 6 && SUCCEEDED(hr); ++i) {
+            /* Constant elements (e.g. off-diagonal zeros during pure scale or
+             * translation) do not need a COM animation object. */
+            if (from[i] == to[i]) {
+                hr = s->transform->SetMatrixElement(i / 2, i % 2, (float)to[i]);
+                continue;
+            }
             IDCompositionAnimation *anim = make_animation(dev, from[i], to[i], duration, cubic);
             hr = anim ? s->transform->SetMatrixElement(i / 2, i % 2, anim) : E_OUTOFMEMORY;
             release(anim); /* The transform keeps its own reference. */
         }
     }
     if (SUCCEEDED(hr)) hr = dev->composition->Commit();
-    if (FAILED(hr)) { note_failure(dev, hr); return false; }
+    if (FAILED(hr)) {
+        note_failure(dev, hr);
+        return false;
+    }
     return true;
 }
 
@@ -327,7 +389,11 @@ extern "C" bool render_surface_set_opacity(RenderSurface *s, double to, double f
         if (to >= 1.0 && duration <= 0) return true; /* Never needed one. */
         hr = dev->composition->CreateEffectGroup(&s->effect);
         if (SUCCEEDED(hr)) hr = s->visual->SetEffect(s->effect);
-        if (FAILED(hr)) { release(s->effect); note_failure(dev, hr); return false; }
+        if (FAILED(hr)) {
+            release(s->effect);
+            note_failure(dev, hr);
+            return false;
+        }
     }
     if (duration <= 0 || !cubic) {
         hr = s->effect->SetOpacity((float)to);
@@ -337,6 +403,9 @@ extern "C" bool render_surface_set_opacity(RenderSurface *s, double to, double f
         release(anim);
     }
     if (SUCCEEDED(hr)) hr = dev->composition->Commit();
-    if (FAILED(hr)) { note_failure(dev, hr); return false; }
+    if (FAILED(hr)) {
+        note_failure(dev, hr);
+        return false;
+    }
     return true;
 }

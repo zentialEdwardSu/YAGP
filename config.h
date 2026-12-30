@@ -16,10 +16,11 @@ typedef struct OverlayConfig {
     int key_tolerance;
     /* Motion script: "" (none), "builtin:<name>" or an absolute .lua path. */
     const wchar_t *script;
-    uint64_t uid;         /* Stable identity; 0 = allocate on load. */
-    uint64_t leader_uid;  /* 0 = not a follower. */
-    uint64_t group_uid;   /* 0 = no group. */
-    bool defer_script;    /* Restore phase: create the overlay before starting it. */
+    uint64_t uid; /* Stable identity; 0 = allocate on load. */
+    uint64_t leader_uid; /* 0 = not a follower. */
+    uint64_t group_uid; /* 0 = no group. */
+    const wchar_t *package; /* Logical group name for the storage resolver. */
+    const struct YagpCharacterData *data; /* Transient. NULL only for the file-backed CLI. */
 } OverlayConfig;
 
 typedef struct GroupConfig {

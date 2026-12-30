@@ -1,4 +1,5 @@
 build/
+build-tidy/
 out/
 out-en/
 .dsh/

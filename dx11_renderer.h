@@ -17,6 +17,11 @@ extern "C" {
 typedef struct RenderDevice RenderDevice;
 typedef struct RenderSurface RenderSurface;
 
+#ifdef YAGP_RESOURCE_TEST
+void render_test_fault(bool resize, bool buffer);
+void render_test_drop_buffer(RenderSurface *s);
+#endif
+
 /* One D3D11 device + DirectComposition device shared by every overlay. */
 RenderDevice *render_device_create(void);
 void render_device_destroy(RenderDevice *dev);

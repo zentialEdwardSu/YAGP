@@ -4,6 +4,8 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,21 +42,29 @@ static bool config_file(wchar_t *out, size_t cap, const wchar_t *name)
     return _snwprintf_s(out, cap, _TRUNCATE, L"%s\\%s", dir, name) > 0;
 }
 
+/* Parses a base-10 signed 32-bit integer terminated by a TAB delimiter. */
 static bool parse_int(wchar_t **cursor, int *out)
 {
+    const wchar_t *s = *cursor;
+    if ((*s < L'0' || *s > L'9') && *s != L'-' && *s != L'+') return false;
+    errno = 0;
     wchar_t *end = NULL;
-    long v = wcstol(*cursor, &end, 10);
-    if (end == *cursor || *end != L'\t') return false;
+    long long v = wcstoll(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != L'\t' || v < INT_MIN || v > INT_MAX) return false;
     *out = (int)v;
     *cursor = end + 1;
     return true;
 }
 
+/* Parses an unsigned 64-bit integer terminated by a TAB delimiter. */
 static bool parse_u64(wchar_t **cursor, uint64_t *out)
 {
+    const wchar_t *s = *cursor;
+    if (*s < L'0' || *s > L'9') return false;
+    errno = 0;
     wchar_t *end = NULL;
-    unsigned long long v = wcstoull(*cursor, &end, 10);
-    if (end == *cursor || *end != L'\t') return false;
+    unsigned long long v = wcstoull(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != L'\t') return false;
     *out = (uint64_t)v;
     *cursor = end + 1;
     return true;
@@ -76,8 +86,8 @@ static bool parse_v4_overlay(wchar_t *line, ConfigEntryFn fn, void *ctx)
     wchar_t *cursor = line + 2;
     OverlayConfig e;
     memset(&e, 0, sizeof(e));
-    if (!parse_u64(&cursor, &e.uid) || !parse_u64(&cursor, &e.leader_uid) ||
-        !parse_u64(&cursor, &e.group_uid)) return false;
+    if (!parse_u64(&cursor, &e.uid) || !parse_u64(&cursor, &e.leader_uid) || !parse_u64(&cursor, &e.group_uid))
+        return false;
     int v[10];
     for (int i = 0; i < 10; ++i) {
         if (!parse_int(&cursor, &v[i])) return false;
@@ -96,7 +106,6 @@ static bool parse_v4_overlay(wchar_t *line, ConfigEntryFn fn, void *ctx)
     e.key_enabled = v[7] != 0;
     e.key_rgb = (uint32_t)v[8] & 0xFFFFFFu;
     e.key_tolerance = v[9];
-    e.defer_script = false;
     fn(&e, ctx);
     return true;
 }
@@ -119,22 +128,21 @@ static bool parse_v4_group(wchar_t *line, ConfigGroupFn fn, void *ctx)
     return true;
 }
 
-static uint64_t s_legacy_uid;
-
 /* v1 lines carry 7 numeric fields, v2/v3 lines 10. Paths are absolute
  * ("C:\..." or "\\server"), so they never parse as a number. v3 may append
  * "\t<script spec>"; Windows paths cannot contain a tab, so the first tab
  * after the numbers ends the GIF path. */
-static bool parse_v3_line(wchar_t *line, ConfigEntryFn fn, void *ctx)
+static bool parse_v3_line(wchar_t *line, uint64_t *legacy_uid, ConfigEntryFn fn, void *ctx)
 {
     int v[10] = {0};
     int n = 0;
     wchar_t *cursor = line;
-    while (n < 10 && parse_int(&cursor, &v[n])) ++n;
+    while (n < 10 && parse_int(&cursor, &v[n]))
+        ++n;
     if ((n != 7 && n != 10) || !*cursor) return false;
     OverlayConfig e;
     memset(&e, 0, sizeof(e));
-    e.uid = s_legacy_uid++;
+    e.uid = (*legacy_uid)++;
     e.path = cursor;
     split_script(cursor, &e);
     e.x = v[0];
@@ -148,12 +156,11 @@ static bool parse_v3_line(wchar_t *line, ConfigEntryFn fn, void *ctx)
     e.key_enabled = v[7] != 0;
     e.key_rgb = (uint32_t)v[8] & 0xFFFFFFu;
     e.key_tolerance = v[9];
-    e.defer_script = false;
     fn(&e, ctx);
     return true;
 }
 
-static void parse_line(wchar_t *line, ConfigEntryFn fn, ConfigGroupFn group_fn, void *ctx)
+static void parse_line(wchar_t *line, uint64_t *legacy_uid, ConfigEntryFn fn, ConfigGroupFn group_fn, void *ctx)
 {
     if (*line == L'#' || *line == 0) return;
     if (line[0] == L'g' && line[1] == L'\t') {
@@ -164,7 +171,7 @@ static void parse_line(wchar_t *line, ConfigEntryFn fn, ConfigGroupFn group_fn, 
         parse_v4_overlay(line, fn, ctx);
         return;
     }
-    parse_v3_line(line, fn, ctx);
+    parse_v3_line(line, legacy_uid, fn, ctx);
 }
 
 void config_load(ConfigEntryFn fn, ConfigGroupFn group_fn, void *ctx)
@@ -198,7 +205,7 @@ void config_load(ConfigEntryFn fn, ConfigGroupFn group_fn, void *ctx)
         log_error("out of memory reading config");
         goto done;
     }
-    if (!ReadFile(f, utf8, (DWORD)size.QuadPart, &got, NULL)) {
+    if (!ReadFile(f, utf8, (DWORD)size.QuadPart, &got, NULL) || got != (DWORD)size.QuadPart) {
         log_warn("cannot read config (error %lu)", (unsigned long)GetLastError());
         goto done;
     }
@@ -215,19 +222,66 @@ void config_load(ConfigEntryFn fn, ConfigGroupFn group_fn, void *ctx)
     MultiByteToWideChar(CP_UTF8, 0, utf8, (int)got, text, wlen);
     text[wlen] = 0;
 
-    s_legacy_uid = 1;
+    uint64_t legacy_uid = 1;
     for (wchar_t *line = text; line && *line;) {
         wchar_t *nl = wcschr(line, L'\n');
         if (nl) *nl = 0;
         size_t n = wcslen(line);
         if (n && line[n - 1] == L'\r') line[n - 1] = 0;
-        parse_line(line, fn, group_fn, ctx);
+        parse_line(line, &legacy_uid, fn, group_fn, ctx);
         line = nl ? nl + 1 : NULL;
     }
 done:
     free(text);
     free(utf8);
     CloseHandle(f);
+}
+
+/* Growable UTF-8 output buffer so config_save performs a single WriteFile. */
+typedef struct OutBuf {
+    char *data;
+    size_t len, cap;
+} OutBuf;
+
+static bool buf_reserve(OutBuf *b, size_t add)
+{
+    if (b->len + add <= b->cap) return true;
+    size_t ncap = b->cap ? b->cap * 2 : 1024;
+    while (ncap < b->len + add)
+        ncap *= 2;
+    char *grown = (char *)realloc(b->data, ncap);
+    if (!grown) return false;
+    b->data = grown;
+    b->cap = ncap;
+    return true;
+}
+
+static bool buf_append(OutBuf *b, const char *s, size_t n)
+{
+    if (!buf_reserve(b, n)) return false;
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+    return true;
+}
+
+/* Appends a wide string as UTF-8, optionally replacing TSV delimiters
+ * (TAB / CR / LF) with spaces so user-provided names cannot corrupt records. */
+static bool buf_append_wide(OutBuf *b, const wchar_t *w, bool sanitize_tsv)
+{
+    if (!w || !*w) return true;
+    int need = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    if (need <= 1) return false;
+    size_t bytes = (size_t)(need - 1);
+    if (!buf_reserve(b, bytes + 1)) return false;
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, b->data + b->len, need, NULL, NULL) <= 0) return false;
+    if (sanitize_tsv) {
+        for (size_t i = 0; i < bytes; ++i) {
+            char c = b->data[b->len + i];
+            if (c == '\t' || c == '\r' || c == '\n') b->data[b->len + i] = ' ';
+        }
+    }
+    b->len += bytes;
+    return true;
 }
 
 static bool write_all(HANDLE f, const char *data, size_t n)
@@ -256,57 +310,47 @@ bool config_save(const ConfigSave *save)
         return false;
     }
 
-    HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) {
-        log_error("cannot open config for writing (error %lu)", (unsigned long)GetLastError());
-        return false;
-    }
-    SetLastError(ERROR_SUCCESS);
-    bool ok = write_all(f, CONFIG_HEADER, sizeof(CONFIG_HEADER) - 1);
+    OutBuf buf = {0};
+    bool ok = buf_append(&buf, CONFIG_HEADER, sizeof(CONFIG_HEADER) - 1);
 
     for (int i = 0; ok && i < save->group_count; ++i) {
         const GroupConfig *g = &save->groups[i];
         char head[128];
-        int hn = _snprintf_s(head, sizeof(head), _TRUNCATE, "g\t%llu\t%d\t",
-                             (unsigned long long)g->uid, g->hidden ? 1 : 0);
-        ok = hn > 0 && write_all(f, head, (size_t)hn);
-        int fn = WideCharToMultiByte(CP_UTF8, 0, g->folder, -1, NULL, 0, NULL, NULL);
-        char *fp = fn > 0 ? (char *)malloc((size_t)fn) : NULL;
-        int nn = WideCharToMultiByte(CP_UTF8, 0, g->name, -1, NULL, 0, NULL, NULL);
-        char *np = nn > 0 ? (char *)malloc((size_t)nn) : NULL;
-        ok = ok && fp && np &&
-             WideCharToMultiByte(CP_UTF8, 0, g->folder, -1, fp, fn, NULL, NULL) > 0 &&
-             WideCharToMultiByte(CP_UTF8, 0, g->name, -1, np, nn, NULL, NULL) > 0 &&
-             write_all(f, fp, (size_t)fn - 1) && write_all(f, "\t", 1) &&
-             write_all(f, np, (size_t)nn - 1) && write_all(f, "\n", 1);
-        free(fp);
-        free(np);
+        int hn =
+            _snprintf_s(head, sizeof(head), _TRUNCATE, "g\t%llu\t%d\t", (unsigned long long)g->uid, g->hidden ? 1 : 0);
+        ok = hn > 0 && buf_append(&buf, head, (size_t)hn) && buf_append_wide(&buf, g->folder, true) &&
+             buf_append(&buf, "\t", 1) && buf_append_wide(&buf, g->name, true) && buf_append(&buf, "\n", 1);
     }
 
     for (int i = 0; ok && i < save->overlay_count; ++i) {
         const OverlayConfig *e = &save->overlays[i];
         char head[256];
-        int hn = _snprintf_s(head, sizeof(head), _TRUNCATE,
-                             "o\t%llu\t%llu\t%llu\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%u\t%d\t",
-                             (unsigned long long)e->uid, (unsigned long long)e->leader_uid,
-                             (unsigned long long)e->group_uid, e->x, e->y, e->scale_pct,
-                             (e->paused ? 1 : 0) | (e->hidden ? 2 : 0), e->topmost, e->locked,
-                             e->clickthrough, e->key_enabled, (unsigned)e->key_rgb, e->key_tolerance);
-        int pn = WideCharToMultiByte(CP_UTF8, 0, e->path, -1, NULL, 0, NULL, NULL);
-        char *p = pn > 0 ? (char *)malloc((size_t)pn) : NULL;
-        ok = hn > 0 && p && WideCharToMultiByte(CP_UTF8, 0, e->path, -1, p, pn, NULL, NULL) > 0 &&
-             write_all(f, head, (size_t)hn) && write_all(f, p, (size_t)pn - 1);
-        free(p);
+        int hn =
+            _snprintf_s(head, sizeof(head), _TRUNCATE, "o\t%llu\t%llu\t%llu\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%u\t%d\t",
+                        (unsigned long long)e->uid, (unsigned long long)e->leader_uid, (unsigned long long)e->group_uid,
+                        e->x, e->y, e->scale_pct, (e->paused ? 1 : 0) | (e->hidden ? 2 : 0), e->topmost, e->locked,
+                        e->clickthrough, e->key_enabled, (unsigned)e->key_rgb, e->key_tolerance);
+        ok = hn > 0 && buf_append(&buf, head, (size_t)hn) && buf_append_wide(&buf, e->path, true);
         if (ok && e->script && *e->script) {
-            int sn = WideCharToMultiByte(CP_UTF8, 0, e->script, -1, NULL, 0, NULL, NULL);
-            char *sp = sn > 0 ? (char *)malloc((size_t)sn) : NULL;
-            ok = sp && WideCharToMultiByte(CP_UTF8, 0, e->script, -1, sp, sn, NULL, NULL) > 0 &&
-                 write_all(f, "\t", 1) && write_all(f, sp, (size_t)sn - 1);
-            free(sp);
+            ok = buf_append(&buf, "\t", 1) && buf_append_wide(&buf, e->script, true);
         }
-        ok = ok && write_all(f, "\n", 1);
+        ok = ok && buf_append(&buf, "\n", 1);
     }
-    ok = ok && FlushFileBuffers(f);
+    if (!ok) {
+        free(buf.data);
+        log_error("out of memory serializing config");
+        return false;
+    }
+
+    HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        free(buf.data);
+        log_error("cannot open config for writing (error %lu)", (unsigned long)GetLastError());
+        return false;
+    }
+    SetLastError(ERROR_SUCCESS);
+    ok = write_all(f, buf.data, buf.len) && FlushFileBuffers(f);
+    free(buf.data);
     DWORD write_error = ok ? 0 : GetLastError();
     if (!ok && write_error == ERROR_SUCCESS) write_error = ERROR_WRITE_FAULT;
     CloseHandle(f);

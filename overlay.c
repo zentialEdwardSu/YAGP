@@ -1,4 +1,7 @@
 #include "overlay.h"
+#include "yagp.h"
+#include "desktop.h"
+#include "builtin_scripts.h"
 #include "group.h"
 #include "app.h"
 #include "applog.h"
@@ -6,6 +9,7 @@
 #include "contacts.h"
 #include "cursor_hook.h"
 #include "i18n.h"
+#include "presets.h"
 #include "log.h"
 #include "monitors.h"
 
@@ -18,7 +22,7 @@
 
 #define DEFAULT_KEY_TOLERANCE 16
 #define MAX_WINDOW_SIDE 4096
-#define POLL_HZ 30            /* Cursor / click-through fallback when the hook is unavailable. */
+#define POLL_HZ 30 /* Cursor / click-through fallback when the hook is unavailable. */
 
 static wchar_t *dup_wcs(const wchar_t *s)
 {
@@ -75,10 +79,7 @@ static SIZE scaled_size(const Overlay *o)
 
 const wchar_t *overlay_name(const Overlay *o)
 {
-    const wchar_t *slash = wcsrchr(o->path, L'\\');
-    const wchar_t *fwd = wcsrchr(o->path, L'/');
-    if (fwd > slash) slash = fwd;
-    return slash ? slash + 1 : o->path;
+    return file_part(o->path);
 }
 
 bool overlay_effective_clickthrough(const Overlay *o)
@@ -106,20 +107,20 @@ bool overlay_effective_drag_locked(const Overlay *o)
     return overlay_effective_locked(o) || !overlay_effective_draggable(o);
 }
 
-static bool overlay_effective_hidden(const Overlay *o)
+bool overlay_effective_hidden(const Overlay *o)
 {
     return o->hidden || (o->group && o->group->hidden);
 }
 
 static bool script_live(const Overlay *o)
 {
-    return o->script && !o->leader && !overlay_effective_hidden(o) && !o->paused && !o->scaling;
+    return o->script_state == SCRIPT_RUNNING && !o->leader && !overlay_effective_hidden(o) && !o->paused && !o->scaling;
 }
 
 bool overlay_is_animating(const Overlay *o)
 {
-    return o->surface && !overlay_effective_hidden(o) && !o->paused && !o->failed && !o->is_static &&
-           o->play.playing && !o->play.held;
+    return o->surface && !overlay_effective_hidden(o) && !o->paused && !o->failed && !o->is_static && o->play.playing &&
+           !o->play.held;
 }
 
 static ClipKey overlay_key(const Overlay *o)
@@ -160,8 +161,7 @@ static void clear_runtime_overrides(Overlay *o)
     o->locked_override = -1;
     o->topmost_override = -1;
     o->draggable_override = -1;
-    if (had_top != overlay_effective_topmost(o) || had_ct != overlay_effective_clickthrough(o))
-        apply_ex_style(o);
+    if (had_top != overlay_effective_topmost(o) || had_ct != overlay_effective_clickthrough(o)) apply_ex_style(o);
     if (had_lock != overlay_effective_drag_locked(o)) overlay_refresh_hook();
 }
 
@@ -174,8 +174,10 @@ static void clear_runtime_overrides(Overlay *o)
 
 static void current_xform(const Overlay *o, Xform *out)
 {
-    if (o->xf_animating) xform_anim_eval(&o->xf, app_seconds(), out);
-    else *out = o->xf.to;
+    if (o->xf_animating)
+        xform_anim_eval(&o->xf, app_seconds(), out);
+    else
+        *out = o->xf.to;
 }
 
 static void compute_aabb(const Overlay *o, int out[4])
@@ -264,16 +266,26 @@ bool overlay_attach_surface(Overlay *o)
     if (o->surface || overlay_effective_hidden(o)) return true; /* A hidden GIF gets its swap chain when shown. */
     const GifStream *g = cur_gif(o);
     o->surface = render_surface_create(g_app.device, o->hwnd, g->out_w, g->out_h);
-    if (!o->surface) return false;
-    push_matrix(o);
-    if (o->opacity < 1.0) render_surface_set_opacity(o->surface, o->opacity, 1.0, 0, NULL);
-    return render_surface_present(o->surface, g->bgra);
+    if (o->surface) {
+        push_matrix(o);
+        if (o->opacity < 1.0) render_surface_set_opacity(o->surface, o->opacity, 1.0, 0, NULL);
+        if (render_surface_present(o->surface, g->bgra)) {
+            o->surface_retry = 0;
+            return true;
+        }
+        overlay_detach_surface(o);
+    }
+    /* A transient attach failure must also retry paused and still images. */
+    o->surface_retry = app_now() + 2 * g_app.qpc_freq;
+    log_warn("cannot attach surface for #%d, retrying in 2 s", o->id);
+    return false;
 }
 
 void overlay_detach_surface(Overlay *o)
 {
     render_surface_destroy(o->surface);
     o->surface = NULL;
+    o->surface_retry = 0;
 }
 
 static void present_full(Overlay *o)
@@ -343,7 +355,8 @@ static bool decode_to(Overlay *o, int target)
     int start = -1;
     if (c->frames && target < c->frame_count) {
         int k = target;
-        while (k > 0 && !(c->frames[k].flags & FRAME_KEYFRAME)) --k;
+        while (k > 0 && !(c->frames[k].flags & FRAME_KEYFRAME))
+            --k;
         if (k > at || at > target) start = k;
     } else if (at > target) {
         start = 0;
@@ -401,10 +414,13 @@ static void advance(Overlay *o, int64_t now)
             o->is_static = true; /* Single frame, looping: already on screen, nothing to schedule. */
             return;
         }
-        if (p->loops_left > 0 && --p->loops_left == 0) {
-            p->held = true; /* Hold the last frame. */
-            deliver_clip_event(o, SEV_CLIP_END, p->frame);
-            return;
+        if (p->loops_left > 0) {
+            --p->loops_left;
+            if (p->loops_left == 0) {
+                p->held = true; /* Hold the last frame. */
+                deliver_clip_event(o, SEV_CLIP_END, p->frame);
+                return;
+            }
         }
         int from = p->from > 0 ? p->from : 0;
         bool ok;
@@ -474,41 +490,7 @@ static bool switch_clip(Overlay *o, int ci, int anchor)
 
 /* ---- motion scripts ------------------------------------------------------ */
 
-typedef struct Builtin {
-    const wchar_t *spec;     /* As stored in the config. */
-    const wchar_t *resource; /* RCDATA name in presets.rc. */
-    const char *chunk;       /* Shown in error messages. */
-    const wchar_t *label;
-} Builtin;
-
-/* Same order as OVERLAY_CMD_SCRIPT_PATROL.. */
-static const Builtin OVERLAY_BUILTINS[] = {
-    {L"builtin:patrol", L"PATROL", "patrol.lua", TXT_PRESET_PATROL},
-    {L"builtin:wander", L"WANDER", "wander.lua", TXT_PRESET_WANDER},
-    {L"builtin:bounce", L"BOUNCE", "bounce.lua", TXT_PRESET_BOUNCE},
-    {L"builtin:follow", L"FOLLOW", "follow.lua", TXT_PRESET_FOLLOW},
-    {L"builtin:flee", L"FLEE", "flee.lua", TXT_PRESET_FLEE},
-    {L"builtin:look", L"LOOK", "look.lua", TXT_PRESET_LOOK},
-};
-#define BUILTIN_COUNT ((int)(sizeof(OVERLAY_BUILTINS) / sizeof(OVERLAY_BUILTINS[0])))
-#define SCRIPT_MAX_BYTES (1024 * 1024)
 #define SCRIPT_MAX_DT 0.25 /* Seconds; a long stall must not teleport the GIF. */
-
-static const Builtin *find_builtin(const wchar_t *spec)
-{
-    for (int i = 0; spec && i < BUILTIN_COUNT; ++i) {
-        if (wcscmp(spec, OVERLAY_BUILTINS[i].spec) == 0) return &OVERLAY_BUILTINS[i];
-    }
-    return NULL;
-}
-
-static const wchar_t *file_part(const wchar_t *path)
-{
-    const wchar_t *slash = wcsrchr(path, L'\\');
-    const wchar_t *fwd = wcsrchr(path, L'/');
-    if (fwd > slash) slash = fwd;
-    return slash ? slash + 1 : path;
-}
 
 static char *to_utf8(const wchar_t *w)
 {
@@ -531,37 +513,14 @@ static bool to_wide(const char *u8, wchar_t *out, size_t cap)
     return true;
 }
 
-/* Reads a .lua file (UTF-8, optional BOM). Caller frees *out. */
-static bool read_script_file(const wchar_t *path, char **out, size_t *len)
-{
-    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER size;
-    DWORD got = 0;
-    char *buf = NULL;
-    bool ok = GetFileSizeEx(f, &size) && size.QuadPart >= 0 && size.QuadPart <= SCRIPT_MAX_BYTES &&
-              (buf = (char *)malloc((size_t)size.QuadPart + 1)) != NULL &&
-              ReadFile(f, buf, (DWORD)size.QuadPart, &got, NULL) && got == (DWORD)size.QuadPart;
-    CloseHandle(f);
-    if (!ok) {
-        free(buf);
-        return false;
-    }
-    size_t skip = got >= 3 && memcmp(buf, "\xEF\xBB\xBF", 3) == 0 ? 3 : 0;
-    memmove(buf, buf + skip, got - skip);
-    *out = buf;
-    *len = got - skip;
-    return true;
-}
-
 /* Hitbox inside the layout box: out = dx, dy, w, h in display pixels (scale,
  * flip and the script transform applied; a transformed box is its bounding box). */
 static void overlay_hitbox(const Overlay *o, int out[4])
 {
     SIZE s = scaled_size(o);
     const Clip *c = cur_clip(o);
-    hitbox_in_window(o->has_override ? o->hitbox_override : c->opaque, c->gif->width, c->gif->height,
-                     s.cx, s.cy, o->flip_x, out);
+    hitbox_in_window(o->has_override ? o->hitbox_override : c->opaque, c->gif->width, c->gif->height, s.cx, s.cy,
+                     o->flip_x, out);
     if (!o->xf_animating && xform_is_identity(&o->xf.to)) return;
     Xform x, shift;
     current_xform(o, &x);
@@ -573,6 +532,56 @@ static void overlay_hitbox(const Overlay *o, int out[4])
     out[1] = bb[1];
     out[2] = bb[2] - bb[0];
     out[3] = bb[3] - bb[1];
+}
+
+/* Debug drawing stays off the pet's composition surface. Only an enabled
+ * outline needs a timer, including during compositor-driven transforms. */
+#define HITBOX_TIMER 101
+static void update_debug_box(Overlay *o)
+{
+    if (!o->debug_box) return;
+    int box[4];
+    overlay_hitbox(o, box);
+    int w = box[2], h = box[3];
+    if (overlay_effective_hidden(o) || w <= 0 || h <= 0) {
+        ShowWindow(o->debug_box, SW_HIDE);
+        return;
+    }
+    RECT old;
+    GetWindowRect(o->debug_box, &old);
+    int x = round_px(o->pos_x) + box[0], y = round_px(o->pos_y) + box[1];
+    if (old.right - old.left != w || old.bottom - old.top != h) {
+        HRGN border = CreateRectRgn(0, 0, w, h);
+        if (!border) return;
+        if (w > 4 && h > 4) {
+            HRGN inside = CreateRectRgn(2, 2, w - 2, h - 2);
+            if (inside) {
+                CombineRgn(border, border, inside, RGN_DIFF);
+                DeleteObject(inside);
+            }
+        }
+        if (!SetWindowRgn(o->debug_box, border, TRUE)) DeleteObject(border);
+    } else if (old.left == x && old.top == y && IsWindowVisible(o->debug_box)) {
+        return;
+    }
+    SetWindowPos(o->debug_box, NULL, x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER);
+}
+
+void overlay_toggle_debug_box(Overlay *o)
+{
+    if (o->debug_box) {
+        KillTimer(o->hwnd, HITBOX_TIMER);
+        DestroyWindow(o->debug_box);
+        o->debug_box = NULL;
+        return;
+    }
+    DWORD ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+    o->debug_box =
+        CreateWindowExW(ex, L"STATIC", NULL, WS_POPUP | SS_WHITERECT, 0, 0, 0, 0, o->hwnd, NULL, g_app.instance, NULL);
+    if (!o->debug_box) return;
+    SetLayeredWindowAttributes(o->debug_box, 0, 225, LWA_ALPHA);
+    SetTimer(o->hwnd, HITBOX_TIMER, 33, NULL);
+    update_debug_box(o);
 }
 
 /* Peer snapshot, rebuilt at most once per change: yagp.others() from N
@@ -615,8 +624,8 @@ static void host_set_pos(void *ctx, double x, double y)
      * Lean flags measured ~30% cheaper per move: we never handle
      * WM_WINDOWPOSCHANGING, and DirectComposition content needs no redraw/copy. */
     SetWindowPos(o->hwnd, NULL, ix, iy, 0, 0,
-                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING |
-                 SWP_NOREDRAW | SWP_NOCOPYBITS | SWP_NOOWNERZORDER);
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_NOREDRAW | SWP_NOCOPYBITS |
+                     SWP_NOOWNERZORDER);
 }
 
 static void host_set_flip(void *ctx, bool flip_x)
@@ -751,10 +760,8 @@ static int host_get_peers(void *ctx, ScriptPeer *out, int cap)
     return n;
 }
 
-static const ScriptHostOps HOST_OPS = {host_get_rect, host_set_pos, host_set_flip, host_set_rate,
+static const ScriptHostOps HOST_OPS = {host_get_rect,  host_set_pos,   host_set_flip,   host_set_rate,
                                        host_get_mouse, host_get_peers, host_get_hitbox, host_set_hitbox};
-
-static Overlay *find_overlay(int id);
 
 static int follower_list(void *ctx, int *ids, int cap)
 {
@@ -768,7 +775,7 @@ static int follower_list(void *ctx, int *ids, int cap)
 
 static void *follower_resolve(void *ctx, int id)
 {
-    Overlay *o = find_overlay(id);
+    Overlay *o = overlay_find(id);
     return o && o->leader == (Overlay *)ctx ? o : NULL;
 }
 
@@ -778,12 +785,21 @@ static const char *follower_name(void *ctx, int id)
     return o ? (o->name_u8 ? o->name_u8 : "") : NULL;
 }
 
-static bool follower_hidden(void *target) { return ((Overlay *)target)->hidden; }
-static bool follower_paused(void *target) { return ((Overlay *)target)->paused; }
-static bool follower_static(void *target) { return ((Overlay *)target)->still_image; }
+static bool follower_hidden(void *target)
+{
+    return ((Overlay *)target)->hidden;
+}
+static bool follower_paused(void *target)
+{
+    return ((Overlay *)target)->paused;
+}
+static bool follower_static(void *target)
+{
+    return ((Overlay *)target)->still_image;
+}
 
-static const ScriptFollowerOps FOLLOWER_OPS = {follower_list, follower_resolve, follower_name,
-                                         follower_hidden, follower_paused, follower_static};
+static const ScriptFollowerOps FOLLOWER_OPS = {follower_list,   follower_resolve, follower_name,
+                                               follower_hidden, follower_paused,  follower_static};
 
 /* ---- extended host ops: clips, playback, composition, input behaviour ---- */
 
@@ -793,7 +809,25 @@ static bool xhost_load_clip(void *ctx, const char *name, const char *rel, char *
 {
     Overlay *o = (Overlay *)ctx;
     wchar_t path[MAX_PATH * 4];
-    if (!clip_resolve_path(o->path, rel, path, MAX_PATH * 4)) {
+    Asset *asset = NULL;
+    if (o->clips[0].asset) {
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, rel, -1, path, MAX_PATH) || !clip_valid_name(path)) {
+            strncpy_s(err, cap, TXT_U8_BAD_CLIP_PATH, _TRUNCATE);
+            return false;
+        }
+        for (size_t i = 0; i < o->asset_count; ++i) {
+            if (clip_name_equal(o->clip_assets[i]->name, path)) {
+                asset = o->clip_assets[i];
+                break;
+            }
+        }
+        if (!asset && !o->clips[0].asset->origin) {
+            strncpy_s(err, cap, TXT_U8_CLIP_OPEN, _TRUNCATE);
+            return false;
+        }
+    }
+    const wchar_t *base = o->clips[0].asset ? o->clips[0].asset->origin : o->path;
+    if (!asset && !clip_resolve_path(base, rel, path, MAX_PATH * 4)) {
         strncpy_s(err, cap, TXT_U8_BAD_CLIP_PATH, _TRUNCATE);
         return false;
     }
@@ -804,7 +838,7 @@ static bool xhost_load_clip(void *ctx, const char *name, const char *rel, char *
     }
     Clip c;
     ClipKey key = overlay_key(o);
-    if (!clip_open(&c, name, path, &key, o->scale_pct, true)) {
+    if (!clip_open(&c, name, path, asset, &key, o->scale_pct, true)) {
         strncpy_s(err, cap, TXT_U8_CLIP_OPEN, _TRUNCATE);
         return false;
     }
@@ -845,7 +879,7 @@ static void xhost_unload_clip(void *ctx, const char *name)
     int at = find_clip(o, name);
     if (at <= 0) return; /* "main" stays. */
     if (at == o->play.clip) {
-        switch_clip(o, 0, SANCHOR_BOTTOM);
+        if (!switch_clip(o, 0, SANCHOR_BOTTOM)) return;
         present_full(o);
         reset_timing(o);
     }
@@ -867,7 +901,8 @@ static bool xhost_clip_info(void *ctx, const char *name, ScriptClipInfo *out)
     out->frames = c->frame_count;
     out->delays = c->delays;
     double total = 0;
-    for (int i = 0; c->delays && i < c->frame_count; ++i) total += c->delays[i];
+    for (int i = 0; c->delays && i < c->frame_count; ++i)
+        total += c->delays[i];
     out->duration = total / 1000.0;
     return true;
 }
@@ -885,8 +920,10 @@ static bool xhost_play(void *ctx, const char *name, const ScriptPlay *sp, char *
     double frac = -1;
     if (sp->sync) {
         int lo = p->from > 0 ? p->from : 0, hi = range_end(o);
-        if (hi > lo) frac = (double)(p->frame - lo) / (double)(hi - lo + 1);
-        else if (hi == lo) frac = 0;
+        if (hi > lo)
+            frac = (double)(p->frame - lo) / (double)(hi - lo + 1);
+        else if (hi == lo)
+            frac = 0;
     }
     bool same = ci == p->clip;
     if (same && !sp->restart) {
@@ -930,7 +967,6 @@ static bool xhost_play(void *ctx, const char *name, const ScriptPlay *sp, char *
         p->has_snapshot = true;
     present_full(o);
     reset_timing(o);
-    app_reschedule();
     return true;
 }
 
@@ -944,7 +980,6 @@ static bool xhost_seek(void *ctx, int frame)
     o->is_static = false;
     present_full(o);
     reset_timing(o);
-    app_reschedule();
     return true;
 }
 
@@ -969,14 +1004,14 @@ static void xhost_set_playing(void *ctx, bool playing)
     o->play.playing = playing;
     if (playing) {
         o->next_frame = app_now() + delay_ticks(o);
-        app_reschedule();
     }
 }
 
 static bool xhost_set_matrix(void *ctx, const double *m, double duration, int easing)
 {
     Overlay *o = (Overlay *)ctx;
-    Xform to = m ? *(const Xform *)m : XFORM_IDENTITY, from;
+    Xform to = XFORM_IDENTITY, from;
+    if (m) memcpy(to.m, m, sizeof(to.m));
     current_xform(o, &from);
     SIZE s = scaled_size(o);
     int bb[4];
@@ -989,7 +1024,6 @@ static bool xhost_set_matrix(void *ctx, const double *m, double duration, int ea
     apply_geometry(o);
     o->peer_dirty = true;
     peers_changed();
-    if (o->xf_animating) app_reschedule();
     return true;
 }
 
@@ -1098,23 +1132,28 @@ static void xhost_set_hidden(void *ctx, bool hidden)
     app_changed();
 }
 
-static void xhost_set_paused(void *ctx, bool paused)
+void overlay_set_paused(Overlay *o, bool paused)
 {
-    Overlay *o = (Overlay *)ctx;
     if (o->still_image || o->paused == paused) return;
     o->paused = paused;
     if (!paused) o->next_frame = app_now();
     reset_tick(o);
+    peers_changed();
     overlay_refresh_hook();
     app_changed();
 }
 
+static void xhost_set_paused(void *ctx, bool paused)
+{
+    overlay_set_paused(ctx, paused);
+}
+
 static const ScriptHostExtOps HOST_EXT = {
-    xhost_load_clip, xhost_unload_clip, xhost_clip_info, xhost_play, xhost_seek, xhost_get_frame,
-    xhost_set_speed, xhost_set_playing, xhost_set_matrix, xhost_set_opacity, xhost_set_cursor,
-    xhost_set_draggable, xhost_set_clickthrough, xhost_set_locked, xhost_set_topmost,
-    xhost_subs_changed, xhost_now, xhost_notify,
-    xhost_is_static, xhost_set_hidden, xhost_set_paused, &FOLLOWER_OPS,
+    xhost_load_clip,    xhost_unload_clip,   xhost_clip_info,        xhost_play,       xhost_seek,
+    xhost_get_frame,    xhost_set_speed,     xhost_set_playing,      xhost_set_matrix, xhost_set_opacity,
+    xhost_set_cursor,   xhost_set_draggable, xhost_set_clickthrough, xhost_set_locked, xhost_set_topmost,
+    xhost_subs_changed, xhost_now,           xhost_notify,           xhost_is_static,  xhost_set_hidden,
+    xhost_set_paused,   &FOLLOWER_OPS,       desktop_register,
 };
 
 /* ---- script lifecycle and calls -------------------------------------------- */
@@ -1133,15 +1172,22 @@ static void sync_pos(Overlay *o)
 
 /* Back to "main", no transform, default input behaviour: what a fresh script
  * (or no script) starts from. */
-static void reset_script_state(Overlay *o)
+static bool reset_script_state(Overlay *o)
 {
     bool switched = o->play.clip != 0;
-    for (int i = o->clip_count - 1; i >= 1; --i) {
-        if (i == o->play.clip) switch_clip(o, 0, SANCHOR_BOTTOM);
+    /* A failed resize must leave the active clip alive. */
+    if (switched && overlay_effective_hidden(o)) {
+        /* All canvases are parked. Keep the feet anchored without allocating a surface. */
+        SIZE before = scaled_size(o);
+        o->play.clip = o->play.frame = 0;
+        SIZE after = scaled_size(o);
+        o->pos_x += (before.cx - after.cx) / 2.0;
+        o->pos_y += before.cy - after.cy;
+    } else if (switched && !switch_clip(o, 0, SANCHOR_BOTTOM))
+        return false;
+    for (int i = o->clip_count - 1; i >= 1; --i)
         clip_close(&o->clips[i]);
-    }
-    if (o->clip_count > 1) o->clip_count = 1;
-    if (o->play.clip != 0) switch_clip(o, 0, SANCHOR_BOTTOM);
+    o->clip_count = 1;
     Playback *p = &o->play;
     free_snapshot(p);
     bool restart = switched || p->from > 0 || p->to >= 0 || p->held || p->speed != 1.0 || !p->playing;
@@ -1174,18 +1220,24 @@ static void reset_script_state(Overlay *o)
     o->has_override = false;
     if (o->flip_x) host_set_flip(o, false);
     o->next_timer = INT64_MAX;
+    return true;
+}
+
+static void detach_script(Overlay *o, ScriptState next)
+{
+    script_destroy(o->script);
+    o->script = NULL;
+    o->subs = 0;
+    o->script_state = next;
+    o->next_timer = INT64_MAX;
+    peers_changed();
 }
 
 /* Stops the script (window stays where it is) and tells the user why. */
 static void script_fail(Overlay *o, const wchar_t *err)
 {
+    detach_script(o, SCRIPT_FAILED);
     clear_runtime_overrides(o);
-    script_destroy(o->script);
-    o->script = NULL;
-    o->subs = 0;
-    o->script_failed = true;
-    o->next_timer = INT64_MAX;
-    peers_changed();
     overlay_refresh_hook();
     wchar_t title[64];
     _snwprintf_s(title, 64, _TRUNCATE, TXT_SCRIPT_STOPPED_TITLE, overlay_name(o));
@@ -1216,13 +1268,13 @@ static bool checked(Overlay *o, bool ok, const wchar_t *err)
 static void deliver_plain(Overlay *o, ScriptEvent ev)
 {
     wchar_t err[512];
-    if (o->script && (o->subs & SEV_BIT(ev))) checked(o, script_plain_event(o->script, ev, err, 512), err);
+    if (script_live(o) && (o->subs & SEV_BIT(ev))) checked(o, script_plain_event(o->script, ev, err, 512), err);
 }
 
 static void deliver_clip_event(Overlay *o, ScriptEvent ev, int frame)
 {
     wchar_t err[512];
-    if (o->script && (o->subs & SEV_BIT(ev)))
+    if (script_live(o) && (o->subs & SEV_BIT(ev)))
         checked(o, script_clip_event(o->script, ev, cur_clip(o)->name, frame, err, 512), err);
 }
 
@@ -1240,71 +1292,102 @@ static void reset_tick(Overlay *o)
     o->vx = o->vy = 0;
 }
 
+static bool set_script_source(Overlay *o, const wchar_t *spec, const YagpAsset *source)
+{
+    Asset *asset = NULL;
+    if (source && source->data) {
+        asset = asset_copy(source, L"script.lua");
+        if (!asset) return false;
+        spec = asset->name;
+    }
+    wchar_t *name = spec && *spec ? dup_wcs(spec) : NULL;
+    if (spec && *spec && !name) {
+        asset_release(asset);
+        return false;
+    }
+    free(o->script_spec);
+    asset_release(o->script_asset);
+    o->script_asset = asset;
+    o->script_spec = name;
+    o->script_state = name ? SCRIPT_PENDING : SCRIPT_NONE;
+    return true;
+}
+
+bool overlay_set_script_data(Overlay *o, const YagpAsset *script)
+{
+    if (!set_script_source(o, script ? script->name : NULL, script)) return false;
+    overlay_set_script(o, o->script_spec);
+    return o->script_state != SCRIPT_FAILED;
+}
+
 void overlay_set_script(Overlay *o, const wchar_t *spec)
 {
-    if (!spec) spec = L"";
-    wchar_t *copy = dup_wcs(spec);
-    if (!copy) return;
-    script_destroy(o->script);
-    o->script = NULL;
-    o->subs = 0;
-    o->script_failed = false;
-    free(o->script_spec);
-    o->script_spec = copy;
-    if (o->leader) {
-        /* A follower's own script stays dormant; only the leader may control it. */
-        script_destroy(o->script);
-        o->script = NULL;
-        o->subs = 0;
-        o->script_failed = false;
-        o->next_timer = INT64_MAX;
-        overlay_refresh_hook();
+    if (o->script_state == SCRIPT_LOADING) return;
+    if (spec != o->script_spec && !set_script_source(o, spec, NULL)) {
+        script_fail(o, TXT_UNKNOWN_ERROR);
         return;
     }
-    reset_script_state(o);
-    o->tick_interval = g_app.qpc_freq / SCRIPT_RATE_DEFAULT;
-    if (!*copy) {
-        overlay_refresh_hook();
+    detach_script(o, o->script_spec ? SCRIPT_PENDING : SCRIPT_NONE);
+    /* A follower's live appearance belongs to the leader. Otherwise always
+     * detach the old script even when starting its successor must wait. */
+    if (!o->leader && !reset_script_state(o)) {
+        script_fail(o, TXT_ERR_MAIN_CLIP);
         return;
     }
+    overlay_start_script(o);
+    overlay_refresh_hook();
+}
 
-    char *src = NULL, *chunk = NULL;
+/* Constructors only record the spec. Link the character and its leader before
+ * running Lua. A top-level hide/show sees LOADING and cannot start it twice. */
+void overlay_start_script(Overlay *o)
+{
+    if (o->script_state != SCRIPT_PENDING || o->leader || overlay_effective_hidden(o)) return;
+    o->script_state = SCRIPT_LOADING;
+    o->tick_interval = g_app.qpc_freq / SCRIPT_RATE_DEFAULT;
+    YagpAsset file = {0};
+    char *chunk = NULL;
     size_t len = 0;
     wchar_t err[512] = TXT_ERR_BUILTIN_MISSING;
-    const Builtin *b = find_builtin(copy);
+    const Builtin *b = find_builtin(o->script_spec);
+    const char *src = NULL;
     if (b) {
-        HRSRC res = FindResourceW(NULL, b->resource, MAKEINTRESOURCEW(10) /* RT_RCDATA */);
-        HGLOBAL mem = res ? LoadResource(NULL, res) : NULL;
-        const void *data = mem ? LockResource(mem) : NULL;
-        len = res ? SizeofResource(NULL, res) : 0;
-        if (data && (src = (char *)malloc(len + 1)) != NULL) memcpy(src, data, len);
-    } else if (read_script_file(copy, &src, &len)) {
-        chunk = to_utf8(file_part(copy));
+        src = builtin_script(b->chunk, &len);
     } else {
-        _snwprintf_s(err, 512, _TRUNCATE, TXT_ERR_READ_SCRIPT, copy);
+        /* The CLI rereads its script on reload. Embedded scripts are snapshots. */
+        const Asset *asset = o->script_asset;
+        if (!asset && !o->clips[0].asset && asset_read_script(o->script_spec, &file) == YAGP_OK) asset = file.file;
+        if (asset) {
+            src = (const char *)asset->bytes;
+            len = asset->size;
+            if (len >= 3 && !memcmp(src, "\xEF\xBB\xBF", 3)) {
+                src += 3;
+                len -= 3;
+            }
+            chunk = to_utf8(file_part(o->script_spec));
+        } else {
+            _snwprintf_s(err, 512, _TRUNCATE, TXT_ERR_READ_SCRIPT, o->script_spec);
+        }
     }
-    char *name = to_utf8(overlay_name(o));
     sync_pos(o);
     reset_tick(o);
-    peers_changed();
     if (src) {
-        o->script = script_create_ex(&HOST_OPS, &HOST_EXT, o, src, len, b ? b->chunk : chunk, name, o->id,
-                                     err, 512);
+        o->script =
+            script_create_ex(&HOST_OPS, &HOST_EXT, o, src, len, b ? b->chunk : chunk, o->name_u8, o->id, err, 512);
     }
-    free(src);
+    yagp_free_asset(&file);
     free(chunk);
-    free(name);
     if (!o->script) {
         reset_script_state(o); /* Undo whatever the failed top level did. */
         script_fail(o, err);
     } else {
+        o->script_state = SCRIPT_RUNNING;
+        peers_changed();
         o->subs = script_subscriptions(o->script);
         refresh_timer(o);
         char u8[MAX_PATH * 4];
         log_info("script #%d loaded: %s", o->id, applog_u8(o->script_spec, u8, sizeof(u8)));
     }
-    overlay_refresh_hook();
-    app_reschedule();
 }
 
 bool overlay_has_followers(const Overlay *o)
@@ -1338,14 +1421,9 @@ bool overlay_bind_leader(Overlay *follower, Overlay *leader, wchar_t *err, size_
             return false;
         }
     }
+    detach_script(follower, follower->script_spec ? SCRIPT_PENDING : SCRIPT_NONE);
     clear_runtime_overrides(follower);
-    script_destroy(follower->script);
-    follower->script = NULL;
-    follower->subs = 0;
-    follower->script_failed = false;
-    follower->next_timer = INT64_MAX;
     follower->leader = leader;
-    peers_changed();
     overlay_refresh_hook();
     app_changed();
     char u8[MAX_PATH * 4];
@@ -1354,12 +1432,11 @@ bool overlay_bind_leader(Overlay *follower, Overlay *leader, wchar_t *err, size_
     return true;
 }
 
-void overlay_unbind_leader(Overlay *follower, bool reload_script)
+void overlay_unbind_leader(Overlay *follower)
 {
     if (!follower || !follower->leader) return;
     follower->leader = NULL;
-    if (reload_script && follower->script_spec && *follower->script_spec)
-        overlay_set_script(follower, follower->script_spec);
+    if (follower->script_spec) overlay_set_script(follower, follower->script_spec);
     peers_changed();
     overlay_refresh_hook();
     app_changed();
@@ -1373,8 +1450,7 @@ void overlay_leader_removed(Overlay *leader)
         if (o->leader != leader) continue;
         o->leader = NULL;
         changed = true;
-        if (!g_app.shutting_down && o->script_spec && *o->script_spec)
-            overlay_set_script(o, o->script_spec);
+        if (!g_app.shutting_down && o->script_spec && *o->script_spec) overlay_set_script(o, o->script_spec);
     }
     if (changed) {
         peers_changed();
@@ -1390,7 +1466,7 @@ bool overlay_is_moving(const Overlay *o)
 
 int64_t overlay_deadline(const Overlay *o)
 {
-    int64_t t = INT64_MAX;
+    int64_t t = o->surface_retry ? o->surface_retry : INT64_MAX;
     if (overlay_is_animating(o)) t = o->next_frame;
     if (overlay_is_moving(o) && o->next_tick < t) t = o->next_tick;
     if (script_live(o) && !o->dragging && o->next_timer < t) t = o->next_timer;
@@ -1421,6 +1497,7 @@ static void hover_check(Overlay *o, int64_t now);
 bool overlay_service(Overlay *o, int64_t now, int64_t slack)
 {
     bool moved = false;
+    if (o->surface_retry && o->surface_retry - now <= slack && overlay_attach_surface(o)) overlay_refresh_hook();
     if (overlay_is_animating(o) && o->next_frame - now <= slack) advance(o, now);
     if (overlay_is_moving(o) && o->next_tick - now <= slack) {
         step_update(o, now);
@@ -1446,8 +1523,11 @@ bool overlay_service(Overlay *o, int64_t now, int64_t slack)
     return moved;
 }
 
+static void invalidate_input_metrics(void);
+
 void overlay_screens_changed(Overlay *o)
 {
+    invalidate_input_metrics();
     sync_pos(o);
     deliver_plain(o, SEV_SCREENS_CHANGED);
 }
@@ -1460,11 +1540,13 @@ void overlay_refresh_visibility(Overlay *o)
     if (hidden == !visible) return;
     if (hidden) {
         overlay_announce(o, false);
+        if (o->debug_box) overlay_toggle_debug_box(o);
         ShowWindow(o->hwnd, SW_HIDE);
         overlay_detach_surface(o);
         /* Keep the decoders (size, frame cache, hitbox) but drop the canvases. */
         free_snapshot(&o->play);
-        for (int i = 0; i < o->clip_count; ++i) clip_park(&o->clips[i]);
+        for (int i = 0; i < o->clip_count; ++i)
+            clip_park(&o->clips[i]);
         ifsm_reset(&o->input);
         overlay_refresh_hook();
         return;
@@ -1479,15 +1561,18 @@ void overlay_refresh_visibility(Overlay *o)
         RECT work;
         SIZE s = scaled_size(o);
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-        o->pos_x = work.left + (work.right - work.left - s.cx) / 2;
-        o->pos_y = work.top + (work.bottom - work.top - s.cy) / 2;
+        LONG cx = work.left + (work.right - work.left - s.cx) / 2;
+        LONG cy = work.top + (work.bottom - work.top - s.cy) / 2;
+        o->pos_x = (double)cx;
+        o->pos_y = (double)cy;
     }
     apply_geometry(o);
-    overlay_attach_surface(o);
     reset_timing(o);
     o->failed = !ok;
+    if (ok) overlay_attach_surface(o);
     reset_tick(o);
     ShowWindow(o->hwnd, SW_SHOWNOACTIVATE);
+    overlay_start_script(o);
     overlay_announce(o, true);
     overlay_refresh_hook();
     moved_externally(o); /* The script resumes from wherever the window is now. */
@@ -1497,8 +1582,7 @@ void overlay_set_hidden(Overlay *o, bool hidden)
 {
     if (o->hidden == hidden) return;
     char u8[MAX_PATH * 4];
-    log_info("GIF #%d %s: %s", o->id, hidden ? "hidden" : "shown",
-             applog_u8(overlay_name(o), u8, sizeof(u8)));
+    log_info("GIF #%d %s: %s", o->id, hidden ? "hidden" : "shown", applog_u8(overlay_name(o), u8, sizeof(u8)));
     o->hidden = hidden;
     overlay_refresh_visibility(o);
 }
@@ -1507,10 +1591,10 @@ void overlay_set_hidden(Overlay *o, bool hidden)
 
 static Contacts s_contacts;
 
-static Overlay *find_overlay(int id)
+Overlay *overlay_find(uint64_t id)
 {
     for (Overlay *o = g_app.overlays; o; o = o->next) {
-        if (o->id == id) return o;
+        if ((uint64_t)o->id == id) return o;
     }
     return NULL;
 }
@@ -1520,7 +1604,7 @@ static Overlay *find_overlay(int id)
 static void notify_contact(Overlay *o, Overlay *other, int other_id, bool begin)
 {
     ScriptEvent ev = begin ? SEV_COLLIDE : SEV_SEPARATE;
-    if (!o || !o->script || !(o->subs & SEV_BIT(ev))) return;
+    if (!o || !script_live(o) || !(o->subs & SEV_BIT(ev))) return;
     ScriptPeer p;
     memset(&p, 0, sizeof(p));
     p.id = other_id;
@@ -1533,7 +1617,7 @@ static void notify_contact(Overlay *o, Overlay *other, int other_id, bool begin)
 static void on_contact(void *ctx, int a, int b, bool begin)
 {
     (void)ctx;
-    Overlay *oa = find_overlay(a), *ob = find_overlay(b);
+    Overlay *oa = overlay_find(a), *ob = overlay_find(b);
     notify_contact(oa, ob, b, begin);
     notify_contact(ob, oa, a, begin);
 }
@@ -1582,13 +1666,15 @@ void overlay_update_contacts(void)
         bx->b = bx->t + hb[3];
     }
     /* Callbacks only run scripts; none of them can add or remove an overlay. */
+    bool dirty = s_peers_dirty;
+    s_peers_dirty = false; /* Contact handlers may move again during delivery. */
     contacts_update(&s_contacts, boxes, n, on_contact, NULL);
 
     /* peer_moved: one event per overlay that changed, only to subscribers. */
-    if (!s_peers_dirty) return;
-    s_peers_dirty = false;
+    if (!dirty && !s_peers_dirty) return;
     bool any_sub = false, watch_moved = false;
-    for (Overlay *q = g_app.overlays; q; q = q->next) any_sub |= script_live(q) && (q->subs & SEV_BIT(SEV_PEER_MOVED));
+    for (Overlay *q = g_app.overlays; q; q = q->next)
+        any_sub |= script_live(q) && (q->subs & SEV_BIT(SEV_PEER_MOVED));
     for (Overlay *o = g_app.overlays; o; o = o->next) {
         if (!o->peer_dirty) continue;
         o->peer_dirty = false;
@@ -1609,18 +1695,30 @@ void overlay_update_contacts(void)
  * drag moves the GIF, right click opens the menu. Shift + right click always
  * opens the menu, whatever the script does. */
 
+static bool s_metrics_valid;
+static InputMetrics s_metrics;
+
+static void invalidate_input_metrics(void)
+{
+    s_metrics_valid = false;
+}
+
+/* Cached system drag/double-click/hover metrics so mouse-move handlers do not
+ * issue 5 Win32 queries per message. Invalidated on display/settings changes. */
 static InputMetrics input_metrics(void)
 {
-    InputMetrics m;
-    m.drag_dx = GetSystemMetrics(SM_CXDRAG);
-    m.drag_dy = GetSystemMetrics(SM_CYDRAG);
-    m.dbl_dx = GetSystemMetrics(SM_CXDOUBLECLK);
-    m.dbl_dy = GetSystemMetrics(SM_CYDOUBLECLK);
-    m.dbl_ms = GetDoubleClickTime();
-    UINT hover = 400;
-    SystemParametersInfoW(SPI_GETMOUSEHOVERTIME, 0, &hover, 0);
-    m.hover_ms = hover;
-    return m;
+    if (!s_metrics_valid) {
+        s_metrics.drag_dx = GetSystemMetrics(SM_CXDRAG);
+        s_metrics.drag_dy = GetSystemMetrics(SM_CYDRAG);
+        s_metrics.dbl_dx = GetSystemMetrics(SM_CXDOUBLECLK);
+        s_metrics.dbl_dy = GetSystemMetrics(SM_CYDOUBLECLK);
+        s_metrics.dbl_ms = GetDoubleClickTime();
+        UINT hover = 400;
+        SystemParametersInfoW(SPI_GETMOUSEHOVERTIME, 0, &hover, 0);
+        s_metrics.hover_ms = hover;
+        s_metrics_valid = true;
+    }
+    return s_metrics;
 }
 
 /* Desktop point -> GIF pixels of the current clip, and whether that pixel is
@@ -1653,14 +1751,12 @@ static void fill_input(const Overlay *o, ScriptInput *in, int button, int x, int
     in->opaque = map_to_gif(o, x, y, &in->gx, &in->gy);
     /* Hook events come from other processes' input, which our thread's key
      * state does not follow: read the global state for those. */
-    SHORT (WINAPI *key)(int) = passthrough ? GetAsyncKeyState : GetKeyState;
+    SHORT(WINAPI * key)(int) = passthrough ? GetAsyncKeyState : GetKeyState;
     in->shift = (key(VK_SHIFT) & 0x8000) != 0;
     in->ctrl = (key(VK_CONTROL) & 0x8000) != 0;
     in->alt = (key(VK_MENU) & 0x8000) != 0;
     in->passthrough = passthrough;
 }
-
-static void show_context_menu(Overlay *o, int x, int y);
 
 /* Delivers the FSM's events in order and runs the default actions. Returns
  * false if o was removed (menu command). */
@@ -1671,8 +1767,8 @@ static bool route(Overlay *o, const InputOut *out, int x, int y, bool passthroug
         bool handled = false;
         if (o->script && script_live(o) && (o->subs & SEV_BIT(ev))) {
             ScriptInput in;
-            fill_input(o, &in, ev == IFSM_ENTER || ev == IFSM_LEAVE || ev == IFSM_HOVER ? SBTN_NONE : out->button,
-                       x, y, passthrough);
+            fill_input(o, &in, ev == IFSM_ENTER || ev == IFSM_LEAVE || ev == IFSM_HOVER ? SBTN_NONE : out->button, x, y,
+                       passthrough);
             in.dx = out->dx;
             in.dy = out->dy;
             wchar_t err[512];
@@ -1699,8 +1795,8 @@ static bool route(Overlay *o, const InputOut *out, int x, int y, bool passthroug
         }
         if (act == IFSM_ACT_MENU) {
             int id = o->id;
-            show_context_menu(o, x, y);
-            return find_overlay(id) != NULL;
+            if (g_app.ui) g_app.ui->context_menu(o, x, y);
+            return overlay_find(id) != NULL;
         }
     }
     return true;
@@ -1739,10 +1835,20 @@ static bool over_hitbox(const Overlay *o, int x, int y)
 static int button_of(UINT msg)
 {
     switch (msg) {
-    case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK: return SBTN_LEFT;
-    case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK: return SBTN_RIGHT;
-    case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK: return SBTN_MIDDLE;
-    default: return SBTN_NONE;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_LBUTTONDBLCLK:
+        return SBTN_LEFT;
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+    case WM_RBUTTONDBLCLK:
+        return SBTN_RIGHT;
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
+    case WM_MBUTTONDBLCLK:
+        return SBTN_MIDDLE;
+    default:
+        return SBTN_NONE;
     }
 }
 
@@ -1771,17 +1877,23 @@ static bool window_input(Overlay *o, UINT msg, WPARAM wp, LPARAM lp)
         break;
     case WM_MOUSEWHEEL:
         return route_wheel(o, p.x, p.y, (double)GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA, false);
-    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
-    case WM_LBUTTONDBLCLK: case WM_RBUTTONDBLCLK: case WM_MBUTTONDBLCLK:
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+    case WM_RBUTTONDBLCLK:
+    case WM_MBUTTONDBLCLK:
         /* Double clicks are detected by the FSM, the same way as for the hook. */
         SetCapture(o->hwnd);
         ifsm_button_down(&o->input, &m, button_of(msg), p.x, p.y, ms, &out);
         break;
-    case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: {
+    case WM_LBUTTONUP:
+    case WM_RBUTTONUP:
+    case WM_MBUTTONUP: {
         ifsm_button_up(&o->input, &m, button_of(msg), p.x, p.y, ms, &out);
         if (!o->input.button && GetCapture() == o->hwnd) ReleaseCapture();
         int id = o->id;
-        if (!route(o, &out, p.x, p.y, false) || !find_overlay(id)) return false;
+        if (!route(o, &out, p.x, p.y, false) || !overlay_find(id)) return false;
         /* Released outside: the leave was swallowed by the capture. */
         RECT wr;
         GetWindowRect(o->hwnd, &wr);
@@ -1837,8 +1949,9 @@ void overlay_refresh_hook(void)
     HookWatch w[CURSOR_HOOK_MAX_WATCH];
     int n = build_watch(w);
     bool cursor = false;
-    for (Overlay *o = g_app.overlays; o; o = o->next) cursor |= wants_cursor(o);
-    cursor_hook_configure(g_app.tray_hwnd, cursor, w, n);
+    for (Overlay *o = g_app.overlays; o; o = o->next)
+        cursor |= wants_cursor(o);
+    cursor_hook_configure(g_app.events, cursor, w, n);
     bool fallback = (cursor || n > 0) && !cursor_hook_running();
     for (Overlay *o = g_app.overlays; o; o = o->next) {
         bool poll = fallback && (wants_cursor(o) || wants_hook_input(o));
@@ -1851,7 +1964,6 @@ void overlay_refresh_hook(void)
         }
         if (!wants_hook_input(o) && overlay_effective_clickthrough(o)) o->hover_at = INT64_MAX;
     }
-    app_reschedule();
 }
 
 static void deliver_cursor(Overlay *o, int x, int y, bool valid)
@@ -1863,26 +1975,22 @@ static void deliver_cursor(Overlay *o, int x, int y, bool valid)
 void overlay_cursor_moved(void)
 {
     POINT p = cursor_hook_pos();
-    for (Overlay *o = g_app.overlays; o; o = o->next) deliver_cursor(o, p.x, p.y, true);
-    app_reschedule();
+    for (Overlay *o = g_app.overlays; o; o = o->next)
+        deliver_cursor(o, p.x, p.y, true);
 }
 
 /* Is o under the cursor, or only covered by something else at (x, y)?
- * Walks up the z-order from the topmost window there to o. */
+ * Walks up the z-order from the topmost non-transparent window there to o. */
 static bool on_top_at(const Overlay *o, int x, int y)
 {
-    if (overlay_effective_topmost(o)) {
-        /* Only another topmost window above it can cover it. */
-        POINT p = {x, y};
-        HWND top = WindowFromPoint(p);
-        if (!top) return true;
-        top = GetAncestor(top, GA_ROOT);
-        if (top == o->hwnd || !(GetWindowLongPtrW(top, GWL_EXSTYLE) & WS_EX_TOPMOST)) return true;
-    }
     POINT p = {x, y};
     HWND top = WindowFromPoint(p); /* Skips WS_EX_TRANSPARENT windows: never o itself. */
     if (!top) return true;
     top = GetAncestor(top, GA_ROOT);
+    if (overlay_effective_topmost(o)) {
+        /* Only another topmost window above it can cover a topmost overlay. */
+        if (top == o->hwnd || !(GetWindowLongPtrW(top, GWL_EXSTYLE) & WS_EX_TOPMOST)) return true;
+    }
     for (HWND h = top; h; h = GetWindow(h, GW_HWNDPREV)) {
         if (h == o->hwnd) return true; /* o is above the window under the cursor. */
     }
@@ -1940,7 +2048,6 @@ void overlay_hook_input(void)
             if (wants_hook_input(o)) passthrough_event(o, &ev[i], &m);
         }
     }
-    app_reschedule();
 }
 
 /* Polling fallback (hook unavailable): cursor and button edges. */
@@ -1954,7 +2061,7 @@ static void poll_input(Overlay *o, int64_t now)
     o->poll_cursor = p;
     int id = o->id;
     if (moved) deliver_cursor(o, p.x, p.y, valid);
-    if (!find_overlay(id) || !wants_hook_input(o)) return;
+    if (!overlay_find(id) || !wants_hook_input(o)) return;
     InputMetrics m = input_metrics();
     HookEvent e;
     memset(&e, 0, sizeof(e));
@@ -1979,28 +2086,37 @@ static void poll_input(Overlay *o, int64_t now)
 
 /* ---- window ------------------------------------------------------------------ */
 
-static void show_context_menu(Overlay *o, int x, int y)
-{
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-    overlay_build_menu(o, menu, 0);
-    UINT cmd = app_track_menu(menu, x, y);
-    DestroyMenu(menu);
-    if (cmd) overlay_command(o, cmd); /* May free o. */
-}
-
+/* Returns the lazily cached Win32 cursor for the overlay's current cursor mode. */
 static HCURSOR cursor_for(const Overlay *o)
 {
+    static HCURSOR s_hand, s_arrow, s_move;
     if (o->cursor_shape == SCURSOR_NONE) return NULL;
-    if (o->cursor_shape == SCURSOR_HAND) return LoadCursorW(NULL, IDC_HAND);
-    if (o->cursor_shape == SCURSOR_ARROW || overlay_effective_drag_locked(o)) return LoadCursorW(NULL, IDC_ARROW);
-    return LoadCursorW(NULL, IDC_SIZEALL);
+    if (o->cursor_shape == SCURSOR_HAND) {
+        if (!s_hand) s_hand = LoadCursorW(NULL, IDC_HAND);
+        return s_hand;
+    }
+    if (o->cursor_shape == SCURSOR_ARROW || overlay_effective_drag_locked(o)) {
+        if (!s_arrow) s_arrow = LoadCursorW(NULL, IDC_ARROW);
+        return s_arrow;
+    }
+    if (!s_move) s_move = LoadCursorW(NULL, IDC_SIZEALL);
+    return s_move;
 }
 
-static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+static LRESULT overlay_message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     Overlay *o = (Overlay *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     switch (msg) {
+    case WM_TIMER:
+        if (o && wp == HITBOX_TIMER) {
+            update_debug_box(o);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        /* A host closes a pet through yagp_remove. Keep its HWND and
+         * renderer alive until the engine releases them together. */
+        return 0;
     case WM_NCCREATE:
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW *)lp)->lpCreateParams);
         break;
@@ -2017,14 +2133,22 @@ static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;
-    case WM_MOUSEMOVE: case WM_MOUSELEAVE: case WM_MOUSEHOVER: case WM_MOUSEWHEEL:
-    case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
-    case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
-    case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
+    case WM_MOUSEMOVE:
+    case WM_MOUSELEAVE:
+    case WM_MOUSEHOVER:
+    case WM_MOUSEWHEEL:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_LBUTTONDBLCLK:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+    case WM_RBUTTONDBLCLK:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
+    case WM_MBUTTONDBLCLK:
     case WM_CAPTURECHANGED:
         if (o) {
             window_input(o, msg, wp, lp); /* May free o. */
-            app_reschedule();
             return 0;
         }
         break;
@@ -2032,7 +2156,11 @@ static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0; /* Our own right-click handling opens the menu (or not). */
     case WM_SYSCOMMAND:
         switch (wp & 0xFFF0) {
-        case SC_MAXIMIZE: case SC_MINIMIZE: case SC_SIZE: case SC_KEYMENU: case SC_MOUSEMENU:
+        case SC_MAXIMIZE:
+        case SC_MINIMIZE:
+        case SC_SIZE:
+        case SC_KEYMENU:
+        case SC_MOUSEMENU:
             return 0;
         }
         break;
@@ -2072,6 +2200,18 @@ static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    /* SetCapture, SetWindowPos and modal loops can synchronously call the
+     * host's WndProc while the outer frame still owns an Overlay pointer.
+     * The CLI drives its own nested timer and has no external dispatcher. */
+    if (g_app.ui) return overlay_message(hwnd, msg, wp, lp);
+    ++g_app.borrowed;
+    LRESULT result = overlay_message(hwnd, msg, wp, lp);
+    --g_app.borrowed;
+    return result;
+}
+
 bool overlay_register_class(HINSTANCE instance)
 {
     WNDCLASSEXW wc;
@@ -2084,14 +2224,25 @@ bool overlay_register_class(HINSTANCE instance)
     return RegisterClassExW(&wc) != 0;
 }
 
+void overlay_shutdown(HINSTANCE instance)
+{
+    UnregisterClassW(OVERLAY_CLASS, instance);
+    contacts_free(&s_contacts);
+    s_peer_n = -1;
+    s_peers_dirty = false;
+    invalidate_input_metrics();
+}
+
 static void center_on_primary(Overlay *o, int cascade)
 {
     RECT work;
     SIZE s = scaled_size(o);
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     int offset = (cascade % 8) * 32;
-    o->pos_x = work.left + (work.right - work.left - s.cx) / 2 + offset;
-    o->pos_y = work.top + (work.bottom - work.top - s.cy) / 2 + offset;
+    LONG cx = work.left + (work.right - work.left - s.cx) / 2 + offset;
+    LONG cy = work.top + (work.bottom - work.top - s.cy) / 2 + offset;
+    o->pos_x = (double)cx;
+    o->pos_y = (double)cy;
     apply_geometry(o);
 }
 
@@ -2115,6 +2266,15 @@ static void init_defaults(Overlay *o)
     ifsm_reset(&o->input);
 }
 
+static bool open_main(Clip *clip, const wchar_t *name, const YagpAsset *image, const ClipKey *key, int pct, bool parked)
+{
+    Asset *asset = image ? asset_copy(image, name) : NULL;
+    if (image && !asset) return false;
+    bool ok = clip_open(clip, "main", name, asset, key, pct, parked);
+    asset_release(asset);
+    return ok;
+}
+
 Overlay *overlay_create(const OverlayConfig *cfg, bool use_position, int cascade)
 {
     Overlay *o = (Overlay *)calloc(1, sizeof(Overlay));
@@ -2125,7 +2285,13 @@ Overlay *overlay_create(const OverlayConfig *cfg, bool use_position, int cascade
     const char *stage = "out of memory";
     init_defaults(o);
     o->id = g_app.next_overlay_id++;
-    o->uid = cfg->uid ? cfg->uid : app_uid_alloc();
+    o->uid = cfg->uid ? cfg->uid : app_storage_id(cfg->package, cfg->path);
+    if (o->uid && !g_app.ui) {
+        stage = "storage ID already in use";
+        for (Overlay *q = g_app.overlays; q; q = q->next)
+            if (q->uid == o->uid) goto fail;
+    }
+    stage = "out of memory";
     o->scale_pct = valid_scale(cfg->scale_pct);
     o->paused = cfg->paused;
     o->topmost = cfg->topmost;
@@ -2139,11 +2305,23 @@ Overlay *overlay_create(const OverlayConfig *cfg, bool use_position, int cascade
     o->path = dup_wcs(cfg->path);
     if (!o->path) goto fail;
     o->name_u8 = to_utf8(overlay_name(o));
+    const YagpCharacterData *data = cfg->data;
+    if (data && data->clip_count) {
+        o->clip_assets = calloc(data->clip_count, sizeof(*o->clip_assets));
+        if (!o->clip_assets) goto fail;
+        for (size_t i = 0; i < data->clip_count; ++i) {
+            Asset *clip = asset_copy(&data->clips[i], NULL);
+            if (!clip) goto fail;
+            o->clip_assets[o->asset_count++] = clip;
+        }
+    }
+    if (!set_script_source(o, cfg->script, data ? &data->script : NULL)) goto fail;
     ClipKey key = overlay_key(o);
-    stage = "cannot open GIF";
-    if (!clip_open(&o->clips[0], "main", o->path, &key, o->scale_pct, false)) goto fail;
+    stage = "cannot decode image";
+    if (!open_main(&o->clips[0], o->path, data ? &data->image : NULL, &key, o->scale_pct, false)) goto fail;
     o->clip_count = 1;
     o->still_image = o->clips[0].gif->is_still;
+    if (o->still_image) o->paused = false;
 
     /* WS_EX_TOOLWINDOW without an owner keeps it off the taskbar and Alt+Tab.
      * WS_EX_NOREDIRECTIONBITMAP: DWM composes only our DirectComposition visual. */
@@ -2153,8 +2331,8 @@ Overlay *overlay_create(const OverlayConfig *cfg, bool use_position, int cascade
     o->aabb[2] = s.cx;
     o->aabb[3] = s.cy;
     stage = "cannot create the overlay window";
-    o->hwnd = CreateWindowExW(ex, OVERLAY_CLASS, overlay_name(o), WS_POPUP,
-                              cfg->x, cfg->y, s.cx, s.cy, NULL, NULL, g_app.instance, o);
+    o->hwnd = CreateWindowExW(ex, OVERLAY_CLASS, overlay_name(o), WS_POPUP, cfg->x, cfg->y, s.cx, s.cy, NULL, NULL,
+                              g_app.instance, o);
     if (!o->hwnd) goto fail;
     o->pos_x = cfg->x;
     o->pos_y = cfg->y;
@@ -2166,33 +2344,21 @@ Overlay *overlay_create(const OverlayConfig *cfg, bool use_position, int cascade
     if (!overlay_attach_surface(o)) goto fail;
     reset_timing(o);
     sync_pos(o);
-    if (o->hidden) clip_park(&o->clips[0]); /* Restored hidden: no canvas until shown. */
-    else ShowWindow(o->hwnd, SW_SHOWNOACTIVATE);
-    /* A custom script that has gone missing is dropped silently on restore. */
-    if (cfg->script && *cfg->script) {
-        if (cfg->defer_script) {
-            o->script_spec = dup_wcs(cfg->script);
-        } else if (find_builtin(cfg->script) || GetFileAttributesW(cfg->script) != INVALID_FILE_ATTRIBUTES) {
-            overlay_set_script(o, cfg->script);
-        } else {
-            char spec_u8[MAX_PATH * 4];
-            log_warn("skipping missing script for GIF #%d: %s", o->id,
-                     applog_u8(cfg->script, spec_u8, sizeof(spec_u8)));
-        }
-    }
+    if (o->hidden)
+        clip_park(&o->clips[0]); /* Restored hidden: no canvas until shown. */
+    else
+        ShowWindow(o->hwnd, SW_SHOWNOACTIVATE);
     {
         char u8[MAX_PATH * 4];
-        log_info("created GIF #%d: %s (%dx%d, %d frame(s), scale %d%%)", o->id,
-                 applog_u8(o->path, u8, sizeof(u8)), o->clips[0].gif->width, o->clips[0].gif->height,
-                 o->clips[0].frame_count, o->scale_pct);
+        log_info("created GIF #%d: %s (%dx%d, %d frame(s), scale %d%%)", o->id, applog_u8(o->path, u8, sizeof(u8)),
+                 o->clips[0].gif->width, o->clips[0].gif->height, o->clips[0].frame_count, o->scale_pct);
     }
     return o;
 
-fail:
-    {
-        char u8[MAX_PATH * 4];
-        log_error("cannot create overlay for %s: %s", applog_u8(cfg->path, u8, sizeof(u8)), stage);
-    }
+fail: {
+    char u8[MAX_PATH * 4];
+    log_error("cannot create overlay for %s: %s", applog_u8(cfg->path, u8, sizeof(u8)), stage);
+}
     overlay_destroy(o);
     return NULL;
 }
@@ -2200,21 +2366,23 @@ fail:
 void overlay_destroy(Overlay *o)
 {
     if (!o) return;
-    script_destroy(o->script);
-    o->script = NULL;
-    o->subs = 0;
+    detach_script(o, SCRIPT_NONE);
     free(o->script_spec);
+    asset_release(o->script_asset);
+    for (size_t i = 0; i < o->asset_count; ++i)
+        asset_release(o->clip_assets[i]);
+    free(o->clip_assets);
     overlay_detach_surface(o);
     if (o->hwnd) {
         SetWindowLongPtrW(o->hwnd, GWLP_USERDATA, 0);
         DestroyWindow(o->hwnd);
     }
     free_snapshot(&o->play);
-    for (int i = 0; i < o->clip_count; ++i) clip_close(&o->clips[i]);
+    for (int i = 0; i < o->clip_count; ++i)
+        clip_close(&o->clips[i]);
     free(o->path);
     free(o->name_u8);
     free(o);
-    peers_changed();
 }
 
 void overlay_cache_ready(void *job)
@@ -2235,33 +2403,36 @@ void overlay_cache_ready(void *job)
     clip_job_done(job);
 }
 
-void overlay_replace(Overlay *o, const wchar_t *path)
+bool overlay_replace(Overlay *o, const wchar_t *path, const YagpAsset *image)
 {
     Clip c;
     ClipKey key = overlay_key(o);
     wchar_t *p = dup_wcs(path);
     char u8[MAX_PATH * 4];
-    if (!p || !clip_open(&c, "main", path, &key, o->scale_pct, overlay_effective_hidden(o))) {
+    if (!p || !open_main(&c, path, image, &key, o->scale_pct, overlay_effective_hidden(o))) {
         free(p);
         log_error("cannot replace GIF: %s", applog_u8(path, u8, sizeof(u8)));
         app_error(TXT_ERR_OPEN_GIF, path);
-        return;
+        return false;
     }
-    /* Clips a script loaded belong to the old GIF's folder: back to a single clip. */
-    for (int i = o->clip_count - 1; i >= 1; --i) clip_close(&o->clips[i]);
-    o->clip_count = 1;
     if (o->surface && !render_surface_resize(o->surface, c.gif->out_w, c.gif->out_h)) {
         clip_close(&c);
         free(p);
         log_error("cannot resize swap chain for GIF #%d: %s", o->id, applog_u8(path, u8, sizeof(u8)));
         app_error(TXT_ERR_SWAPCHAIN, path);
-        return;
+        return false;
     }
+    /* play.clip may still point at an extra clip. */
     POINT center = {round_px(o->pos_x) + scaled_size(o).cx / 2, round_px(o->pos_y) + scaled_size(o).cy / 2};
+    /* Surface resize succeeded: now drop extra clips from the old GIF's folder. */
+    for (int i = o->clip_count - 1; i >= 1; --i)
+        clip_close(&o->clips[i]);
+    o->clip_count = 1;
     free_snapshot(&o->play);
     clip_close(&o->clips[0]);
     o->clips[0] = c;
     o->still_image = c.gif->is_still;
+    if (o->still_image) o->paused = false;
     o->is_static = o->still_image;
     o->play.clip = 0;
     o->play.frame = 0;
@@ -2272,30 +2443,30 @@ void overlay_replace(Overlay *o, const wchar_t *path)
     o->has_override = false;
     SetWindowTextW(o->hwnd, overlay_name(o));
     SIZE s = scaled_size(o);
-    o->pos_x = center.x - s.cx / 2;
-    o->pos_y = center.y - s.cy / 2;
+    LONG cx = center.x - s.cx / 2;
+    LONG cy = center.y - s.cy / 2;
+    o->pos_x = (double)cx;
+    o->pos_y = (double)cy;
     apply_geometry(o);
     present_full(o);
     reset_timing(o);
     peers_changed();
     /* The script keeps running, but its clips are gone: reload it so it
      * starts over with the new GIF (its top level loads clips again). */
-    if (o->script) {
-        wchar_t *spec = dup_wcs(o->script_spec);
-        if (spec) overlay_set_script(o, spec);
-        free(spec);
-    }
+    if (o->script) overlay_set_script(o, o->script_spec);
     log_info("replaced GIF #%d: %s", o->id, applog_u8(o->path, u8, sizeof(u8)));
     deliver_plain(o, SEV_MOVED); /* Size changed. */
+    return true;
 }
 
 /* Re-decode from frame 0 so the key also applies to already-composited pixels. */
-static void apply_color_key(Overlay *o)
+void overlay_apply_color_key(Overlay *o)
 {
     ClipKey key = overlay_key(o);
     free_snapshot(&o->play);
     bool ok = true;
-    for (int i = 0; i < o->clip_count; ++i) ok &= clip_rekey(&o->clips[i], &key, o->scale_pct);
+    for (int i = 0; i < o->clip_count; ++i)
+        ok &= clip_rekey(&o->clips[i], &key, o->scale_pct);
     if (!ok) {
         o->failed = true;
         return;
@@ -2315,307 +2486,81 @@ static void apply_canvas_for(Overlay *o, int pct)
     clip_canvas_size(c->gif, pct, &w, &h);
     if (w == c->gif->out_w && h == c->gif->out_h) return;
     free_snapshot(&o->play);
-    if (!clip_resize_canvas(c, pct) || (o->surface && !render_surface_resize(o->surface, w, h))) {
+    if (!clip_resize_canvas(c, pct)) {
         o->failed = true;
         return;
     }
+    if (o->surface && !render_surface_resize(o->surface, w, h)) {
+        /* The canvas has already changed. Never upload it to the old chain. */
+        overlay_detach_surface(o);
+    }
     o->play.frame = 0;
-    push_matrix(o);
-    present_full(o);
     reset_timing(o);
+    if (o->surface) {
+        push_matrix(o);
+        present_full(o);
+    } else {
+        overlay_attach_surface(o);
+    }
 }
 
-/* Colour of the main GIF's first top-left pixel, ignoring any current key. */
-static bool corner_color(const Overlay *o, uint32_t *rgb)
+POINT overlay_begin_scale(Overlay *o)
 {
-    GifStream g;
-    if (gif_stream_open(&g, o->path) != 0) return false;
-    bool ok = gif_stream_next(&g) == 1;
-    const uint8_t *px = g.bgra; /* Full-size canvas: B, G, R, A of pixel (0, 0). */
-    bool opaque = ok && px[3] != 0;
-    if (opaque) *rgb = (uint32_t)px[2] << 16 | (uint32_t)px[1] << 8 | px[0];
-    gif_stream_close(&g);
-    return opaque;
-}
-
-typedef struct ScalePreview {
-    int id;       /* Not a pointer: the overlay can be removed while the dialog is open. */
-    POINT anchor; /* Fixed centre: re-deriving it each step would drift by rounding. */
-} ScalePreview;
-
-static POINT layout_center(const Overlay *o)
-{
+    o->scaling = true;
+    apply_canvas_for(o, 100);
     SIZE s = scaled_size(o);
     POINT c = {round_px(o->pos_x) + s.cx / 2, round_px(o->pos_y) + s.cy / 2};
     return c;
 }
 
-static void preview_scale(int pct, void *ctx)
+void overlay_preview_scale(Overlay *o, int pct, POINT anchor)
 {
-    ScalePreview *sp = (ScalePreview *)ctx;
-    Overlay *o = find_overlay(sp->id);
-    if (!o) return;
     o->scale_pct = valid_scale(pct);
     SIZE s = scaled_size(o);
-    o->pos_x = sp->anchor.x - s.cx / 2;
-    o->pos_y = sp->anchor.y - s.cy / 2;
+    LONG cx = anchor.x - s.cx / 2;
+    LONG cy = anchor.y - s.cy / 2;
+    o->pos_x = (double)cx;
+    o->pos_y = (double)cy;
     apply_geometry(o);
 }
 
-void overlay_command(Overlay *o, UINT cmd)
+void overlay_finish_scale(Overlay *o)
 {
-    switch (cmd) {
-    case OVERLAY_CMD_PAUSE:
-        if (o->still_image) return;
-        o->paused = !o->paused;
-        if (!o->paused) {
-            o->next_frame = app_now();
-            reset_tick(o);
-        }
-        overlay_refresh_hook();
-        break;
-    case OVERLAY_CMD_REPLACE:
-        app_pick_files(PICK_REPLACE, o);
-        break;
-    case OVERLAY_CMD_TOPMOST: {
-        bool next = !overlay_effective_topmost(o);
-        o->topmost = next;
-        o->topmost_override = -1;
-        apply_ex_style(o);
-        break;
-    }
-    case OVERLAY_CMD_LOCK: {
-        bool next = !overlay_effective_drag_locked(o);
-        o->locked = next;
-        o->locked_override = -1;
-        o->draggable_override = -1;
-        overlay_refresh_hook();
-        break;
-    }
-    case OVERLAY_CMD_CLICKTHROUGH:
-        o->clickthrough = !overlay_effective_clickthrough(o);
-        o->ct_override = -1; /* The user's choice wins over a script's. */
-        apply_ex_style(o);
-        overlay_refresh_hook();
-        if (o->clickthrough) {
-            log_info("GIF #%d: click-through enabled", o->id);
-            app_notify(TXT_CLICKTHROUGH_ON_TITLE, TXT_CLICKTHROUGH_ON_TEXT);
-        }
-        break;
-    case OVERLAY_CMD_HIDE:
-        overlay_set_hidden(o, !o->hidden);
-        if (o->hidden) app_notify(TXT_HIDDEN_TITLE, TXT_HIDDEN_TEXT);
-        break;
-    case OVERLAY_CMD_LEADER_NONE:
-        overlay_unbind_leader(o, true);
-        break;
-    case OVERLAY_CMD_RECENTER:
-        center_on_primary(o, 0);
-        moved_externally(o);
-        break;
-    case OVERLAY_CMD_REMOVE:
-        app_remove_overlay(o);
-        return;
-    case OVERLAY_CMD_COLOR_KEY: {
-        uint32_t rgb = o->key_rgb;
-        int tol = o->key_tolerance;
-        int id = o->id;
-        if (!o->key_enabled && !corner_color(o, &rgb)) rgb = 0x00FF00;
-        bool ok = app_prompt_color_key(&rgb, &tol);
-        o = find_overlay(id); /* Removed while the dialog was open? (nested message loop) */
-        if (!ok || !o) return;
-        o->key_enabled = true;
-        o->key_rgb = rgb;
-        o->key_tolerance = tol;
-        apply_color_key(o);
-        break;
-    }
-    case OVERLAY_CMD_COLOR_KEY_CORNER: {
-        uint32_t rgb;
-        if (!corner_color(o, &rgb)) {
-            app_notify(TXT_NO_KEY_TITLE, TXT_NO_KEY_TEXT);
-            return;
-        }
-        o->key_enabled = true;
-        o->key_rgb = rgb;
-        apply_color_key(o);
-        break;
-    }
-    case OVERLAY_CMD_SCALE: {
-        /* While the dialog is open:
-         * - the script is suspended, so it cannot move the window away from the
-         *   anchor the preview re-centres on at every step;
-         * - the canvas is full size, so the preview shrinks the real image like
-         *   the final result instead of stretching a small canvas (which makes
-         *   nearest-neighbour columns double up and shimmer as the slider moves).
-         * The scaled canvas is rebuilt once when the dialog closes. */
-        ScalePreview sp = {o->id, layout_center(o)};
-        int pct = o->scale_pct;
-        o->scaling = true;
-        apply_canvas_for(o, 100);
-        bool ok = app_prompt_scale(&pct, preview_scale, &sp);
-        /* The dialog runs a nested message loop in which the overlay's own menu
-         * and the tray menu stay usable: it may have been removed meanwhile. */
-        o = find_overlay(sp.id);
-        if (!o) return;
-        if (ok) preview_scale(pct, &sp); /* On cancel the preview is already reverted. */
-        apply_canvas_for(o, o->scale_pct);
-        o->scaling = false;
-        reset_tick(o);
-        moved_externally(o); /* Picks up the final position and size. */
-        if (!ok) return;
-        break;
-    }
-    case OVERLAY_CMD_SCRIPT_NONE:
-        overlay_set_script(o, NULL);
-        break;
-    case OVERLAY_CMD_SCRIPT_PATROL:
-    case OVERLAY_CMD_SCRIPT_WANDER:
-    case OVERLAY_CMD_SCRIPT_BOUNCE:
-    case OVERLAY_CMD_SCRIPT_FOLLOW:
-    case OVERLAY_CMD_SCRIPT_FLEE:
-    case OVERLAY_CMD_SCRIPT_LOOK:
-        overlay_set_script(o, OVERLAY_BUILTINS[cmd - OVERLAY_CMD_SCRIPT_PATROL].spec);
-        break;
-    case OVERLAY_CMD_SCRIPT_FILE:
-        app_pick_files(PICK_SCRIPT, o);
-        return;
-    case OVERLAY_CMD_SCRIPT_NEW_PATROL:
-    case OVERLAY_CMD_SCRIPT_NEW_WANDER:
-    case OVERLAY_CMD_SCRIPT_NEW_BOUNCE:
-    case OVERLAY_CMD_SCRIPT_NEW_FOLLOW:
-    case OVERLAY_CMD_SCRIPT_NEW_FLEE:
-    case OVERLAY_CMD_SCRIPT_NEW_LOOK: {
-        const Builtin *b = &OVERLAY_BUILTINS[cmd - OVERLAY_CMD_SCRIPT_NEW_PATROL];
-        wchar_t name[64];
-        _snwprintf_s(name, 64, _TRUNCATE, L"my_%hs", b->chunk);
-        app_new_script(o, b->resource, name);
-        return; /* Bound when the helper reports the saved path. */
-    }
-    case OVERLAY_CMD_SCRIPT_RELOAD: {
-        wchar_t *spec = o->script_spec ? dup_wcs(o->script_spec) : NULL;
-        if (!spec) return;
-        overlay_set_script(o, spec);
-        free(spec);
-        break;
-    }
-    case OVERLAY_CMD_COLOR_KEY_OFF:
-        if (!o->key_enabled) return;
-        o->key_enabled = false;
-        apply_color_key(o);
-        break;
-    default:
-        return;
-    }
-    peers_changed(); /* paused / scripted / size as other scripts see them. */
-    app_changed();
+    apply_canvas_for(o, o->scale_pct);
+    o->scaling = false;
+    reset_tick(o);
+    moved_externally(o);
+    peers_changed();
 }
 
-#define LEADER_ID_SPAN 100000
-void overlay_leader_command(UINT cmd)
+void overlay_recenter(Overlay *o)
 {
-    if (cmd < OVERLAY_LEADER_CMD_BASE) return;
-    UINT packed = cmd - OVERLAY_LEADER_CMD_BASE;
-    Overlay *follower = find_overlay((int)(packed / LEADER_ID_SPAN));
-    Overlay *leader = find_overlay((int)(packed % LEADER_ID_SPAN));
-    if (!follower || !leader) return;
-    wchar_t err[256];
-    if (!overlay_bind_leader(follower, leader, err, ARRAYSIZE(err)))
-        app_notify(TXT_MENU_LEADER, err);
+    center_on_primary(o, 0);
+    moved_externally(o);
+    peers_changed();
 }
 
-void overlay_build_menu(const Overlay *o, HMENU menu, UINT base)
+void overlay_set_topmost(Overlay *o, bool enabled)
 {
-    HMENU leader = CreatePopupMenu();
-    if (leader) {
-        AppendMenuW(leader, MF_STRING | (o->leader ? 0 : MF_CHECKED), base + OVERLAY_CMD_LEADER_NONE,
-                    TXT_MENU_LEADER_NONE);
-        if (overlay_has_followers(o)) {
-            AppendMenuW(leader, MF_STRING | MF_GRAYED, 0, TXT_MENU_LEADER_CHAIN);
-        } else {
-            for (Overlay *cand = g_app.overlays; cand; cand = cand->next) {
-                if (cand == o || cand->leader) continue;
-                wchar_t label[MAX_PATH + 32];
-                _snwprintf_s(label, ARRAYSIZE(label), _TRUNCATE, L"%s  #%d", overlay_name(cand), cand->id);
-                AppendMenuW(leader, MF_STRING | (o->leader == cand ? MF_CHECKED : 0),
-                            OVERLAY_LEADER_CMD_BASE + (UINT)o->id * LEADER_ID_SPAN + (UINT)cand->id, label);
-            }
-        }
-        AppendMenuW(menu, MF_POPUP | (o->leader ? MF_CHECKED : 0), (UINT_PTR)leader, TXT_MENU_LEADER);
-    }
-    HMENU key = CreatePopupMenu();
-    if (key) {
-        wchar_t label[64];
-        if (o->key_enabled) {
-            _snwprintf_s(label, 64, _TRUNCATE, TXT_MENU_KEY_CURRENT, (unsigned)o->key_rgb, o->key_tolerance);
-            AppendMenuW(key, MF_STRING | MF_GRAYED, 0, label);
-            AppendMenuW(key, MF_SEPARATOR, 0, NULL);
-        }
-        AppendMenuW(key, MF_STRING, base + OVERLAY_CMD_COLOR_KEY, TXT_MENU_KEY_HEX);
-        AppendMenuW(key, MF_STRING, base + OVERLAY_CMD_COLOR_KEY_CORNER, TXT_MENU_KEY_CORNER);
-        AppendMenuW(key, MF_STRING | (o->key_enabled ? 0 : MF_GRAYED), base + OVERLAY_CMD_COLOR_KEY_OFF, TXT_MENU_KEY_OFF);
-    }
-    HMENU motion = CreatePopupMenu();
-    if (motion) {
-        const wchar_t *spec = o->script_spec ? o->script_spec : L"";
-        const Builtin *cur = find_builtin(spec);
-        if (o->script_failed) {
-            AppendMenuW(motion, MF_STRING | MF_GRAYED, 0, TXT_MENU_SCRIPT_FAILED);
-            AppendMenuW(motion, MF_SEPARATOR, 0, NULL);
-        }
-        AppendMenuW(motion, MF_STRING | (*spec ? 0 : MF_CHECKED), base + OVERLAY_CMD_SCRIPT_NONE, TXT_MENU_SCRIPT_NONE);
-        for (int i = 0; i < BUILTIN_COUNT; ++i) {
-            AppendMenuW(motion, MF_STRING | (cur == &OVERLAY_BUILTINS[i] ? MF_CHECKED : 0),
-                        base + OVERLAY_CMD_SCRIPT_PATROL + (UINT)i, OVERLAY_BUILTINS[i].label);
-        }
-        AppendMenuW(motion, MF_SEPARATOR, 0, NULL);
-        if (*spec && !cur) AppendMenuW(motion, MF_STRING | MF_GRAYED | MF_CHECKED, 0, file_part(spec));
-        AppendMenuW(motion, MF_STRING, base + OVERLAY_CMD_SCRIPT_FILE, TXT_MENU_SCRIPT_FILE);
-        HMENU fresh = CreatePopupMenu(); /* Freed with its parent (DestroyMenu is recursive). */
-        if (fresh) {
-            for (int i = 0; i < BUILTIN_COUNT; ++i) {
-                AppendMenuW(fresh, MF_STRING, base + OVERLAY_CMD_SCRIPT_NEW_PATROL + (UINT)i,
-                            OVERLAY_BUILTINS[i].label);
-            }
-            AppendMenuW(motion, MF_POPUP, (UINT_PTR)fresh, TXT_MENU_SCRIPT_NEW);
-        }
-        AppendMenuW(motion, MF_STRING | (*spec ? 0 : MF_GRAYED), base + OVERLAY_CMD_SCRIPT_RELOAD, TXT_MENU_SCRIPT_RELOAD);
-    }
-    UINT chk;
-    AppendMenuW(menu, MF_STRING | (o->failed || o->still_image ? MF_GRAYED : 0),
-                base + OVERLAY_CMD_PAUSE, o->paused ? TXT_MENU_RESUME : TXT_MENU_PAUSE);
-    AppendMenuW(menu, MF_STRING, base + OVERLAY_CMD_REPLACE, TXT_MENU_REPLACE);
-    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    {
-        wchar_t label[32];
-        _snwprintf_s(label, 32, _TRUNCATE, TXT_MENU_SCALE, o->scale_pct);
-        AppendMenuW(menu, MF_STRING | (overlay_effective_hidden(o) ? MF_GRAYED : 0),
-                    base + OVERLAY_CMD_SCALE, label);
-    }
-    if (key) AppendMenuW(menu, MF_POPUP | (o->key_enabled ? MF_CHECKED : 0), (UINT_PTR)key, TXT_MENU_COLOR_KEY);
-    if (o->leader) {
-        if (motion) DestroyMenu(motion);
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, TXT_MENU_SCRIPT_FOLLOWER);
-    } else if (motion) {
-        bool on = o->script_spec && *o->script_spec;
-        AppendMenuW(menu, MF_POPUP | (on ? MF_CHECKED : 0), (UINT_PTR)motion, TXT_MENU_SCRIPT);
-    }
-    chk = overlay_effective_topmost(o) ? MF_CHECKED : 0;
-    AppendMenuW(menu, MF_STRING | chk, base + OVERLAY_CMD_TOPMOST, TXT_MENU_TOPMOST);
-    chk = overlay_effective_drag_locked(o) ? MF_CHECKED : 0;
-    AppendMenuW(menu, MF_STRING | chk, base + OVERLAY_CMD_LOCK, TXT_MENU_LOCK);
-    chk = overlay_effective_clickthrough(o) ? MF_CHECKED : 0;
-    AppendMenuW(menu, MF_STRING | chk, base + OVERLAY_CMD_CLICKTHROUGH, TXT_MENU_CLICKTHROUGH);
-    AppendMenuW(menu, MF_STRING, base + OVERLAY_CMD_RECENTER, TXT_MENU_RECENTER);
-    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING, base + OVERLAY_CMD_HIDE, o->hidden ? TXT_MENU_SHOW : TXT_MENU_HIDE);
-    AppendMenuW(menu, MF_STRING, base + OVERLAY_CMD_REMOVE, TXT_MENU_REMOVE);
+    o->topmost = enabled;
+    o->topmost_override = -1;
+    apply_ex_style(o);
+}
+
+void overlay_set_locked(Overlay *o, bool enabled)
+{
+    o->locked = enabled;
+    o->locked_override = -1;
+    o->draggable_override = -1;
+    overlay_refresh_hook();
 }
 
 void overlay_to_config(const Overlay *o, OverlayConfig *out)
 {
     double x, y;
     peer_rect(o, &x, &y); /* The layout box: a script transform is not saved. */
+    out->data = NULL;
+    out->package = NULL;
     out->path = o->path;
     out->x = round_px(x);
     out->y = round_px(y);
@@ -2632,5 +2577,58 @@ void overlay_to_config(const Overlay *o, OverlayConfig *out)
     out->uid = o->uid;
     out->leader_uid = o->leader ? o->leader->uid : 0;
     out->group_uid = o->group ? o->group->uid : 0;
-    out->defer_script = false;
+}
+
+/* Engine-facing operations shared by the stock CLI and embedded hosts. */
+void overlay_describe(const Overlay *o, YagpCharacter *out)
+{
+    SIZE size = scaled_size(o);
+    out->id = (uint64_t)o->id;
+    out->window = o->hwnd;
+    out->x = round_px(o->pos_x);
+    out->y = round_px(o->pos_y);
+    out->width = size.cx;
+    out->height = size.cy;
+    overlay_hitbox(o, out->hitbox);
+    out->hidden = overlay_effective_hidden(o);
+    out->clickthrough = overlay_effective_clickthrough(o);
+    out->paused = o->paused;
+    out->script_failed = o->script_state == SCRIPT_FAILED;
+}
+
+void overlay_clickthrough(Overlay *o, bool enabled)
+{
+    o->ct_override = -1;
+    o->clickthrough = enabled;
+    apply_ex_style(o);
+    overlay_refresh_hook();
+}
+
+bool overlay_preview(Overlay *o, const char *clip)
+{
+    if (overlay_effective_hidden(o) || o->still_image) return false;
+    ScriptPlay sp = {-1, -1, 1, 1.0, SANCHOR_BOTTOM, false, true};
+    char error[256];
+    return xhost_play(o, clip, &sp, error, sizeof(error));
+}
+
+unsigned overlay_subscriptions(void)
+{
+    unsigned mask = 0;
+    for (Overlay *o = g_app.overlays; o; o = o->next)
+        if (script_live(o)) mask |= o->subs;
+    return mask;
+}
+
+void overlay_broadcast(ScriptEvent ev, const char *name, const char *data)
+{
+    for (Overlay *o = g_app.overlays; o; o = o->next) {
+        if (!script_live(o) || !(o->subs & SEV_BIT(ev))) continue;
+        if (ev == SEV_HOST) {
+            wchar_t err[512] = {0};
+            checked(o, script_host_event(o->script, name, data, err, ARRAYSIZE(err)), err);
+        } else {
+            deliver_plain(o, ev);
+        }
+    }
 }

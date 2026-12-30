@@ -2,9 +2,8 @@
 
 [中文](README.md) | English
 
-Shows animated GIFs as borderless, transparent desktop overlays with no taskbar
-or Alt+Tab entry. It lives in the notification area and avoids GDI,
-UpdateLayeredWindow, SDL, and shader compilation entirely:
+YAGP displays GIFs, PNGs and JPEGs as transparent desktop overlays with no taskbar
+or Alt+Tab entry. Animation uses DirectComposition.
 
 `giflib LZW -> premultiplied BGRA canvas (CPU) -> UpdateSubresource into the
 swap-chain back buffer -> composition swap chain -> DirectComposition visual -> DWM`
@@ -16,9 +15,19 @@ multi-monitor support.
 Menu names below are those of the English build (`-DYAGP_LANG=en`). The
 default build shows the same entries in Chinese.
 
+## Desktop pet engine
+
+`yagp_cli.exe` provides the command line and tray. Link `libyagp` statically or through its DLL to create independent transparent pet windows in your own Windows process. The host pumps messages and drives updates. Lua can react to application windows, local time, media playback, audio peaks, host events and state.
+
+ABI v2 accepts in-memory characters and member arrays through `yagp_load` and `yagp_load_compose`. Prepare data with `yagp_read_file` or `yagp_parse_compose`, or load paths directly with `yagp_load_file` and `yagp_load_compose_file`. Rebuild hosts when upgrading from v1.
+
+C character IDs match Lua `yagp.id` for the lifetime of one engine. To restore saved state across launches, install a `yagp_set_storage_resolver` callback before loading the characters.
+
+[C API](include/yagp.h) · [Minimal host](example/host.c) · [CMake consumer](example/CMakeLists.txt) · [Embedding and Lua guide in Chinese](docs/embedding.md)
+
 ## Build
 
-Windows 10/11, Visual Studio 2022+ (MSVC), CMake 3.25+. giflib 5.2.2, Lua 5.4.7,
+Windows 10/11, Visual Studio 2022+ (MSVC with C++20 and a Windows SDK with C++/WinRT), CMake 3.25+. giflib 5.2.2, Lua 5.4.7,
 rxi/log.c and libyaml 0.2.5 (all MIT) are pulled in by `FetchContent` at configure
 time (SHA-256 pinned; log.c is pinned to commit `f9ea349`). For offline builds pass
 `-DFETCHCONTENT_SOURCE_DIR_GIFLIB=<dir>`,
@@ -31,8 +40,8 @@ From any shell (no VS developer prompt needed):
 
 ```powershell
 cmake --preset release            # Visual Studio generator, x64, into out\
-cmake --build --preset release    # yagp, script_test, log_test, gif_dump, image_dump, group_test, compose_test, config_test
-.\out\Release\yagp.exe [file.gif ...]
+cmake --build --preset release
+.\out\Release\yagp_cli.exe [file.gif | file.png | file.jpg | file.compose ...]
 ```
 
 The exe is self-contained (static CRT, icon and Lua presets embedded).
@@ -101,7 +110,7 @@ python tools/make_icon.py    # needs Pillow; edit RADIUS in the script to change
   Matching pixels are made transparent during compositing.
 - Drag a GIF with the left mouse button unless it is locked.
 - A click-through GIF ignores the mouse; turn it off from the tray submenu.
-- Running `yagp.exe file.gif` again adds the file to the running instance.
+- Running `yagp_cli.exe file.gif` again adds the file to the running instance.
 - "Start with Windows" writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YAGP`
   (per-user, no admin rights). It shows as checked only if the entry points at
   the running exe. Startup is silent: no notification is shown.
@@ -122,9 +131,9 @@ python tools/make_icon.py    # needs Pillow; edit RADIUS in the script to change
 ### Terminal output
 
 ```powershell
-.\out\Release\yagp.exe --verbose
-.\out\Release\yagp.exe -v .\example\legacy-demo\main.gif
-.\out\Release\yagp.exe --verbose > yagp.log 2> yagp.err
+.\out\Release\yagp_cli.exe --verbose
+.\out\Release\yagp_cli.exe -v .\example\legacy-demo\main.gif
+.\out\Release\yagp_cli.exe --verbose > yagp.log 2> yagp.err
 ```
 
 `--verbose`/`-v` mirrors every following log line to the terminal that started
@@ -142,6 +151,18 @@ Redirected output is UTF-8; a console is written with `WriteConsoleW`.
 - The `--pick` helper produces no terminal output.
 
 ## Examples
+
+Run either command to see the same pet in the tray app or in a separate example host. The host runs for 30 seconds by default. The example specifies 12 seconds.
+
+```powershell
+.\out\Release\yagp_cli.exe .\example\legacy-demo\desktop.compose
+.\out\Release\yagp_cli.exe --preview-ms 12000 .\example\legacy-demo\desktop.compose
+.\out\Release\yagp_host.exe .\example\legacy-demo\desktop.compose 12000
+```
+
+Use `--preview-ms 12000` for a 12-second isolated preview without the tray, single-instance forwarding, settings or disk cache. Use the script menu to reload, preview loaded clips or show the hitbox. Settings retain their original location. On launch, the CLI migrates an existing startup command only if it exactly matches the quoted legacy executable in the same directory.
+
+Install with `cmake --install out --config Release --prefix out/sdk`. With that prefix on `CMAKE_PREFIX_PATH`, call `find_package(YAGP CONFIG REQUIRED)` and link `YAGP::shared` or `YAGP::static`. Use the static CRT for the static archive. Keep `libyagp.dll` beside a dynamic host. See [the standalone project](example/CMakeLists.txt).
 
 `example/` contains standalone demos for the new features:
 
@@ -247,7 +268,7 @@ above the primary monitor). Positions refer to the window's top-left corner.
 | `yagp.set_flip(bool)` | Mirror horizontally |
 | `yagp.set_rate(hz)` | `update` calls per second, 1-144, default 60 |
 | `yagp.name` | GIF file name |
-| `yagp.id` | This GIF's id, unique for this run (changes on restart) |
+| `yagp.id` | This GIF's id, shared with the C API and unique for this engine instance |
 | `yagp.others()` | Every other media: `{ {id, name, x, y, w, h, hx, hy, hw, hh, cx, cy, vx, vy, scripted, paused, still, follower, leader, leader_id}, ... }`, including ones without a script and paused ones. `x, y, w, h` is the window, `hx, hy, hw, hh` the visible area, `cx, cy` its centre. `vx`, `vy` are px/s over its last tick, 0 when not moving. `still` marks images, `follower` marks followers, `leader` marks overlays with followers |
 | `yagp.peer(id)` | One GIF's peer table, or nil |
 | `yagp.overlaps([x, y [, w, h]])` | Other GIFs whose visible area overlaps this GIF's. No arguments: where it is now; x, y: with the window moved there; explicit w, h: that rect at x, y. Sharing an edge is not an overlap |
@@ -332,7 +353,7 @@ end
 
 ## Design notes
 
-- File dialogs run in a short-lived helper process (`yagp.exe --pick
+- File dialogs run in a short-lived helper process (`yagp_cli.exe --pick
   add|replace|script|logdir <id>`, or `--pick newscript <id> <preset> <name>`),
   which sends the chosen path back with `WM_COPYDATA` and exits. In-process, the
   dialog loaded about 100 shell DLLs, third-party shell extensions and about 20
@@ -386,10 +407,10 @@ end
   3.9 MB. The scale slider previews with the visual transform only; the canvas
   is re-decoded from frame 0 at the new size on OK. Frame-cache dirty boxes
   stay in GIF pixels and are mapped to canvas coordinates during playback.
-- One UI thread blocks in `MsgWaitForMultipleObjectsEx` on a high-resolution
-  waitable timer armed for the earliest due frame or script tick. With
-  everything paused it waits indefinitely, using 0% CPU. Menus, dialogs and
-  drags run nested loops, so a USER timer keeps animations moving during those.
+- The CLI waits for messages, the wake handle and a high-resolution frame timer
+  in `MsgWaitForMultipleObjectsEx`. A USER timer keeps animations moving in
+  nested modal loops. Embedded hosts obtain their wait interval from
+  `yagp_next_timeout`. Only the CLI creates a frame timer.
 - Files are memory-mapped; looping rewinds the read offset instead of reopening.
   giflib's per-frame `SavedImages` bookkeeping is freed after every frame so
   memory stays flat.
@@ -400,7 +421,7 @@ end
   The process is PerMonitorV2, so monitor rects and window positions share the
   same physical-pixel coordinates.
 - `script.c` talks to the overlay only through a small callback table
-  (`ScriptHostOps`), so `script_test` can drive it with a fake window.
+  (`ScriptHostOps`), so `test_script` can drive it with a fake window.
 - The config is a tab-separated text file, now v3: an optional trailing
   `\t<script>` column holds `builtin:<name>` or a `.lua` path. v1/v2 files load
   unchanged. Older builds would read the extra column as part of the GIF path
@@ -441,19 +462,12 @@ lose the memory cap and the instruction limit.
 After `cmake --build --preset release`:
 
 ```powershell
-python tests/test_gif_stream.py out\Release\gif_dump.exe   # needs Pillow
-python tests/test_frame_cache.py out\Release\gif_dump.exe
-python tests/test_still_image.py out\Release\image_dump.exe
-out\Release\group_test.exe
-out\Release\compose_test.exe
-out\Release\config_test.exe
-out\Release\script_test.exe
-out\Release\log_test.exe
+ctest --preset release  # Python and Pillow for the media tests
 ```
 
 The still-image test generates PNG/JPEG fixtures with Pillow and covers alpha,
 colour key, hitbox, JPEG decoding, corrupt files and oversized-image rejection;
-`script_test` covers chainable follower handles, safe invalidation after deletion
+`test_script` covers chainable follower handles, safe invalidation after deletion
 and rejection of animation calls on still followers.
 
 The decoder test compares composited frames and delays against Pillow,
@@ -462,7 +476,7 @@ keying, and rejection of malformed hex colours. It also decodes every case into
 shrunken canvases (half, a fifth, an odd 37×29, 1×1) and checks them pixel by
 pixel against a nearest-centre sample of the full-size reference.
 
-`script_test` runs the Lua host against a fake window, a fake cursor and a fake
+`test_script` runs the Lua host against a fake window, a fake cursor and a fake
 two-monitor layout (different sizes, offset, so there is a gap). It checks the
 sandbox, the instruction and memory limits, error line numbers and the mouse
 API. It runs each preset for up to 200k ticks while asserting that it stays on
@@ -481,7 +495,7 @@ are covered too: all six levels, argument conversion, the 1024-byte marker, the
 100-lines-per-second limit and its summary, notification titles/truncation,
 return values and the 3-second throttle.
 
-`log_test` checks the file sink: the `yagp-YYYYMMDD.log` name, append across
+`test_applog` checks the file sink: the `yagp-YYYYMMDD.log` name, append across
 enables, line order and levels, CR/LF escaping and truncation, no writes after
 stop, the 8 KB test cap, a day rollover and multi-threaded line integrity. It
 also checks the `--verbose` terminal mirror: stdout/stderr routing, output while
@@ -520,6 +534,7 @@ text.
 
 | Component | Version/commit | License | Use |
 |---|---|---|---|
+| [ConcurrentQueue](https://github.com/cameron314/concurrentqueue/tree/v1.0.5) | v1.0.5 | BSD-2-Clause | Dispatcher |
 | [giflib](https://giflib.sourceforge.net/) | 5.2.2 | MIT (Copyright (c) 1997 Eric S. Raymond) | GIF/LZW decoding |
 | [Lua](https://www.lua.org/) | 5.4.7 | MIT (Copyright (c) 1994-2024 Lua.org, PUC-Rio) | Sandboxed scripting runtime; the `lstrlib.c` pattern-work patch remains under the Lua license |
 | [rxi/log.c](https://github.com/rxi/log.c) | commit `f9ea349` | MIT (Copyright (c) 2020 rxi) | Logging core |
@@ -529,7 +544,7 @@ text.
 The complete third-party license texts are in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). CMake, Python, Pillow and
 Visual Studio/MSVC are build/test tools only; they are not linked into
-`yagp.exe` and are not distributed with it.
+`yagp_cli.exe` and are not distributed with it.
 
 Except for the third-party components above, the source code, scripts,
 documentation and the demo assets in `example/` are released under the MIT

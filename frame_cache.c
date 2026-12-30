@@ -23,13 +23,13 @@ typedef struct CacheHeader {
     uint32_t magic;
     uint32_t version;
     uint64_t file_size;
-    uint64_t file_mtime;    /* FILETIME of last write */
+    uint64_t file_mtime; /* FILETIME of last write */
     uint32_t key_enabled;
     uint32_t key_rgb;
     int32_t key_tolerance;
     int32_t width, height;
     int32_t frame_count;
-    uint16_t opaque[4];     /* Result, not a key: not compared on load. */
+    uint16_t opaque[4]; /* Result, not a key: not compared on load. */
 } CacheHeader;
 #pragma pack(pop)
 
@@ -89,8 +89,12 @@ static bool cache_file(const wchar_t *dir, const wchar_t *path, const CacheHeade
 {
     uint64_t hash = path_hash(path);
     const uint32_t key[3] = {h->key_enabled, h->key_rgb, (uint32_t)h->key_tolerance};
-    const uint8_t *k = (const uint8_t *)key;
-    for (size_t i = 0; i < sizeof(key); ++i) hash = (hash ^ k[i]) * 1099511628211ull;
+    for (size_t i = 0; i < 3; ++i) {
+        uint32_t v = key[i];
+        for (int b = 0; b < 4; ++b) {
+            hash = (hash ^ (uint8_t)(v >> (b * 8))) * 1099511628211ull;
+        }
+    }
     return _snwprintf_s(out, cap, _TRUNCATE, L"%s\\%016llx.ygc", dir, (unsigned long long)hash) > 0;
 }
 
@@ -117,16 +121,13 @@ static bool write_exact(HANDLE f, const void *buf, size_t n)
 
 static bool load(const wchar_t *file, const CacheHeader *want, FrameCache *out)
 {
-    HANDLE f = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                           FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    HANDLE f = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (f == INVALID_HANDLE_VALUE) return false;
     CacheHeader h;
-    bool ok = read_exact(f, &h, sizeof(h)) &&
-              h.magic == want->magic && h.version == want->version &&
+    bool ok = read_exact(f, &h, sizeof(h)) && h.magic == want->magic && h.version == want->version &&
               h.file_size == want->file_size && h.file_mtime == want->file_mtime &&
               h.key_enabled == want->key_enabled && h.key_rgb == want->key_rgb &&
-              h.key_tolerance == want->key_tolerance &&
-              h.width == want->width && h.height == want->height &&
+              h.key_tolerance == want->key_tolerance && h.width == want->width && h.height == want->height &&
               h.frame_count > 0 && h.frame_count <= MAX_CACHE_FRAMES;
     if (ok) {
         size_t dsize = (size_t)h.frame_count * sizeof(*out->dirty);
@@ -169,12 +170,12 @@ static void save(const wchar_t *dir, const wchar_t *file, const CacheHeader *h, 
     wchar_t tmp[MAX_PATH * 2];
     /* Process and thread in the name: builds may run on a worker thread. */
     if (_snwprintf_s(tmp, MAX_PATH * 2, _TRUNCATE, L"%s.%lu.%lu.tmp", file, GetCurrentProcessId(),
-                     GetCurrentThreadId()) <= 0) return;
+                     GetCurrentThreadId()) <= 0)
+        return;
     SHCreateDirectoryExW(NULL, dir, NULL); /* Creates intermediate folders too. */
     HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE) return;
-    bool ok = write_exact(f, h, sizeof(*h)) &&
-              write_exact(f, c->dirty, (size_t)c->frame_count * sizeof(*c->dirty)) &&
+    bool ok = write_exact(f, h, sizeof(*h)) && write_exact(f, c->dirty, (size_t)c->frame_count * sizeof(*c->dirty)) &&
               write_exact(f, c->frames, (size_t)c->frame_count * sizeof(*c->frames));
     CloseHandle(f);
     /* A cache is disposable: no flush, just an atomic rename. */
@@ -183,10 +184,14 @@ static void save(const wchar_t *dir, const wchar_t *file, const CacheHeader *h, 
 
 /* Region {l, t, r, b} of a w-wide canvas; scans below only look inside it,
  * because gif_stream reports which pixels a frame can have changed. */
-typedef struct Region { int l, t, r, b; } Region;
+typedef struct Region {
+    int l, t, r, b;
+} Region;
 
 /* Bounding box of pixels inside rg that differ between two premultiplied
- * BGRA canvases (pixels outside rg must be equal). */
+ * BGRA canvases (pixels outside rg must be equal). Bounds the left/right
+ * scans by the current best [l, r) and skips per-pixel scanning entirely once
+ * the horizontal span already covers rg. */
 static void diff_box(const uint8_t *a, const uint8_t *b, int w, Region rg, uint16_t box[4])
 {
     int l = rg.r, t = rg.b, r = rg.l, btm = rg.t;
@@ -195,31 +200,68 @@ static void diff_box(const uint8_t *a, const uint8_t *b, int w, Region rg, uint1
         const uint32_t *ra = (const uint32_t *)(a + (size_t)y * stride);
         const uint32_t *rb = (const uint32_t *)(b + (size_t)y * stride);
         if (!memcmp(ra + rg.l, rb + rg.l, run)) continue;
-        int x0 = rg.l, x1 = rg.r;
-        while (ra[x0] == rb[x0]) ++x0;          /* Row differs, so both stop in range. */
-        while (ra[x1 - 1] == rb[x1 - 1]) --x1;
-        if (x0 < l) l = x0;
-        if (x1 > r) r = x1;
         if (y < t) t = y;
         btm = y + 1;
+        /* Only search outside [l, r) since inner pixels cannot widen the box. */
+        if (l > rg.l) {
+            int x0 = rg.l;
+            while (x0 < l && ra[x0] == rb[x0])
+                ++x0;
+            if (x0 < l) l = x0;
+        }
+        if (r < rg.r) {
+            int x1 = rg.r;
+            while (x1 > r && ra[x1 - 1] == rb[x1 - 1])
+                --x1;
+            if (x1 > r) r = x1;
+        }
     }
-    if (r <= l) { box[0] = box[1] = box[2] = box[3] = 0; return; }
+    if (r <= l) {
+        box[0] = box[1] = box[2] = box[3] = 0;
+        return;
+    }
     box[0] = (uint16_t)l;
     box[1] = (uint16_t)t;
     box[2] = (uint16_t)r;
     box[3] = (uint16_t)btm;
 }
 
-/* Grows [*l, *r) x [*t, *b) to cover every pixel in rg with alpha != 0. */
+/* Grows [*l, *r) x [*t, *b) to cover every pixel in rg with alpha != 0.
+ * Uses 32-bit pixel loads and skips interior columns already covered by the
+ * current bounding box. */
 static void grow_opaque(const uint8_t *bgra, int w, Region rg, int *l, int *t, int *r, int *b)
 {
+    const uint32_t *pixels = (const uint32_t *)bgra;
     for (int y = rg.t; y < rg.b; ++y) {
-        const uint8_t *row = bgra + (size_t)y * (size_t)w * 4;
+        const uint32_t *row = pixels + (size_t)y * (size_t)w;
+        bool inside_y = y >= *t && y < *b;
+        if (inside_y) {
+            /* Row cannot change *t or *b; only inspect columns outside [*l, *r). */
+            if (*l <= rg.l && *r >= rg.r) continue;
+            int left_end = *l < rg.r ? *l : rg.r;
+            for (int x = rg.l; x < left_end; ++x) {
+                if (row[x] & 0xFF000000u) {
+                    *l = x;
+                    break;
+                }
+            }
+            int right_start = *r > rg.l ? *r : rg.l;
+            for (int x = rg.r; x > right_start; --x) {
+                if (row[x - 1] & 0xFF000000u) {
+                    *r = x;
+                    break;
+                }
+            }
+            continue;
+        }
+
         int x0 = rg.l;
-        while (x0 < rg.r && !row[x0 * 4 + 3]) ++x0;
+        while (x0 < rg.r && !(row[x0] & 0xFF000000u))
+            ++x0;
         if (x0 == rg.r) continue;
         int x1 = rg.r;
-        while (!row[(x1 - 1) * 4 + 3]) --x1; /* Stops at x0 at the latest. */
+        while (x1 > *r && x1 > x0 && !(row[x1 - 1] & 0xFF000000u))
+            --x1;
         if (x0 < *l) *l = x0;
         if (x1 > *r) *r = x1;
         if (y < *t) *t = y;
@@ -236,13 +278,19 @@ static void copy_region(uint8_t *dst, const uint8_t *src, int w, Region rg)
     }
 }
 
+static bool cancelled(const FrameCacheCancel *cancel)
+{
+    return cancel && cancel->requested(cancel->user);
+}
+
 /* One full decode pass with a private stream, so the caller's playback
  * state is untouched. */
-static bool build(const wchar_t *path, bool key_enabled, uint32_t key_rgb, int key_tolerance,
-                  FrameCache *out)
+static bool build(const wchar_t *path, const Asset *asset, bool key_enabled, uint32_t key_rgb, int key_tolerance,
+                  FrameCache *out, const FrameCacheCancel *cancel)
 {
     GifStream g;
-    if (gif_stream_open(&g, path) != 0) return false;
+    int result = asset ? gif_stream_open_memory(&g, asset->bytes, asset->size) : gif_stream_open(&g, path);
+    if (result != 0) return false;
     gif_stream_set_color_key(&g, key_enabled, key_rgb, key_tolerance);
     size_t canvas = (size_t)g.width * (size_t)g.height * 4;
     uint8_t *prev = (uint8_t *)malloc(canvas);
@@ -256,16 +304,26 @@ static bool build(const wchar_t *path, bool key_enabled, uint32_t key_rgb, int k
     int ol = g.width, ot = g.height, orr = 0, ob = 0;
     const Region full = {0, 0, g.width, g.height};
     while (ok) {
+        if (cancelled(cancel)) {
+            ok = false;
+            break;
+        }
         int status = gif_stream_next(&g);
         /* Matches playback: an error after at least one frame ends the loop. */
         if (status == 0 || (status < 0 && n > 0)) break;
-        if (status < 0 || n == MAX_CACHE_FRAMES) { ok = false; break; }
+        if (status < 0 || n == MAX_CACHE_FRAMES) {
+            ok = false;
+            break;
+        }
         if (n == cap) {
             cap *= 2;
             uint16_t (*grown)[4] = (uint16_t (*)[4])realloc(out->dirty, (size_t)cap * sizeof(*out->dirty));
             if (grown) out->dirty = grown;
             FrameInfo *fgrown = grown ? (FrameInfo *)realloc(out->frames, (size_t)cap * sizeof(*out->frames)) : NULL;
-            if (!fgrown) { ok = false; break; }
+            if (!fgrown) {
+                ok = false;
+                break;
+            }
             out->frames = fgrown;
         }
         /* Keyframe: decoding can start here on a blank canvas and give the same
@@ -279,7 +337,10 @@ static bool build(const wchar_t *path, bool key_enabled, uint32_t key_rgb, int k
         fi->offset = (uint32_t)g.frame_offset;
         fi->delay_ms = (uint32_t)g.delay_ms;
         fi->flags = cleared || (whole && !g.frame_transparent && g.frame_disposal != 3) ? FRAME_KEYFRAME : 0;
-        cleared = whole && g.frame_disposal == 2;
+        /* Canvas is guaranteed blank before the next frame if:
+         *  - disposal 2 clears the entire canvas (or clears the only rect drawn onto a blank canvas), or
+         *  - disposal 3 restores a canvas that was already blank. */
+        cleared = ((cleared || whole) && g.frame_disposal == 2) || (cleared && g.frame_disposal == 3);
         if (n == 0) {
             grow_opaque(g.bgra, g.width, full, &ol, &ot, &orr, &ob);
             memcpy(first, g.bgra, canvas);
@@ -323,10 +384,12 @@ static bool build(const wchar_t *path, bool key_enabled, uint32_t key_rgb, int k
     return ok;
 }
 
-static bool get(const wchar_t *path, bool key_enabled, uint32_t key_rgb, int key_tolerance,
-                int width, int height, const wchar_t *dir, bool allow_build, FrameCache *out)
+static bool get(const wchar_t *path, const Asset *asset, bool key_enabled, uint32_t key_rgb, int key_tolerance,
+                int width, int height, const wchar_t *dir, bool allow_build, FrameCache *out,
+                const FrameCacheCancel *cancel)
 {
     memset(out, 0, sizeof(*out));
+    if (cancelled(cancel)) return false;
     CacheHeader h;
     memset(&h, 0, sizeof(h));
     h.magic = CACHE_MAGIC;
@@ -338,11 +401,21 @@ static bool get(const wchar_t *path, bool key_enabled, uint32_t key_rgb, int key
     h.height = height;
 
     wchar_t file[MAX_PATH * 2];
-    bool cacheable = dir && *dir && file_identity(path, &h.file_size, &h.file_mtime) &&
-                     cache_file(dir, path, &h, file, MAX_PATH * 2);
+    /* A borrowed label is never a path. File-backed objects snapshot the
+     * identity together with their bytes, even if the file changes later. */
+    bool cacheable = dir && *dir;
+    if (asset) {
+        path = asset->origin;
+        h.file_size = asset->size;
+        h.file_mtime = asset->modified;
+        cacheable = cacheable && path && h.file_mtime;
+    } else if (cacheable) {
+        cacheable = file_identity(path, &h.file_size, &h.file_mtime);
+    }
+    if (cacheable) cacheable = cache_file(dir, path, &h, file, ARRAYSIZE(file));
     if (cacheable && load(file, &h, out)) return true;
-    if (!allow_build || !build(path, key_enabled, key_rgb, key_tolerance, out)) return false;
-    if (out->width != width || out->height != height) {
+    if (!allow_build || !build(path, asset, key_enabled, key_rgb, key_tolerance, out, cancel)) return false;
+    if (cancelled(cancel) || out->width != width || out->height != height) {
         frame_cache_free(out);
         return false;
     }
@@ -354,14 +427,14 @@ static bool get(const wchar_t *path, bool key_enabled, uint32_t key_rgb, int key
     return true;
 }
 
-bool frame_cache_get(const wchar_t *path, bool key_enabled, uint32_t key_rgb, int key_tolerance,
-                     int width, int height, const wchar_t *dir, FrameCache *out)
+bool frame_cache_get(const wchar_t *path, const Asset *asset, bool key_enabled, uint32_t key_rgb, int key_tolerance,
+                     int width, int height, const wchar_t *dir, FrameCache *out, const FrameCacheCancel *cancel)
 {
-    return get(path, key_enabled, key_rgb, key_tolerance, width, height, dir, true, out);
+    return get(path, asset, key_enabled, key_rgb, key_tolerance, width, height, dir, true, out, cancel);
 }
 
-bool frame_cache_load(const wchar_t *path, bool key_enabled, uint32_t key_rgb, int key_tolerance,
+bool frame_cache_load(const wchar_t *path, const Asset *asset, bool key_enabled, uint32_t key_rgb, int key_tolerance,
                       int width, int height, const wchar_t *dir, FrameCache *out)
 {
-    return get(path, key_enabled, key_rgb, key_tolerance, width, height, dir, false, out);
+    return get(path, asset, key_enabled, key_rgb, key_tolerance, width, height, dir, false, out, NULL);
 }

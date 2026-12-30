@@ -73,6 +73,8 @@ void ifsm_move(InputFsm *f, const InputMetrics *m, int x, int y, bool inside, un
     }
 }
 
+/* Starts a button press; ignores chorded secondary buttons while one is active.
+ * Resets the hover timer so clicking in place does not fire a stale hover on release. */
 void ifsm_button_down(InputFsm *f, const InputMetrics *m, int button, int x, int y, unsigned ms, InputOut *out)
 {
     (void)m;
@@ -87,13 +89,16 @@ void ifsm_button_down(InputFsm *f, const InputMetrics *m, int button, int x, int
     f->down_y = y;
     f->last_x = x;
     f->last_y = y;
+    f->move_ms = ms;
+    f->hovered = false;
     f->dragging = false;
     f->script_drag = false;
-    (void)ms;
     out->button = button;
     emit(out, IFSM_DOWN);
 }
 
+/* Completes the active press: emits UP plus either DRAG_END (if script-owned)
+ * or CLICK (and DOUBLE_CLICK when within the system time/distance thresholds). */
 void ifsm_button_up(InputFsm *f, const InputMetrics *m, int button, int x, int y, unsigned ms, InputOut *out)
 {
     clear(out);
@@ -101,6 +106,8 @@ void ifsm_button_up(InputFsm *f, const InputMetrics *m, int button, int x, int y
     out->button = button;
     bool dragged = f->dragging, script_drag = f->script_drag;
     ifsm_cancel(f);
+    f->move_ms = ms;
+    f->hovered = false;
     emit(out, IFSM_UP);
     if (dragged) {
         if (script_drag) emit(out, IFSM_DRAG_END);

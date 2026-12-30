@@ -6,6 +6,7 @@
 #include <wchar.h>
 
 #include "frame_cache.h"
+#include "assets.h"
 #include "gif_stream.h"
 #include "script.h"
 
@@ -22,6 +23,7 @@ typedef struct ClipKey {
 typedef struct Clip {
     char name[SCRIPT_CLIP_NAME_MAX];
     wchar_t *path;
+    Asset *asset; /* NULL for file-backed CLI clips. */
     GifStream *gif;
     /* From the frame cache (NULL / 0 until it is ready): per-frame change
      * boxes, the frame index and its delays (ms, for yagp.clip_info). */
@@ -29,20 +31,19 @@ typedef struct Clip {
     FrameInfo *frames;
     uint32_t *delays;
     int frame_count;
-    int opaque[4];          /* Visible area in GIF pixels; empty = unknown. */
-    struct CacheJob *job;   /* Build in progress on the worker thread. */
+    int opaque[4]; /* Visible area in GIF pixels; empty = unknown. */
+    struct CacheJob *job; /* Build in progress on the worker thread. */
     bool parked;
 } Clip;
 
-/* Posted to the tray window by the worker; the handler passes lParam to
- * clip_cache_ready for every clip, then frees it with clip_job_done. */
-#define WM_APP_CACHE_READY (WM_APP + 3)
+void *clip_take_finished(void);
+void clip_shutdown(void);
 
 /* Canvas size for a scale: the displayed size below 100%, native above. */
 void clip_canvas_size(const GifStream *g, int pct, int *w, int *h);
 /* Opens path and decodes frame 0 at the canvas size pct needs. parked =
  * keep only a 1x1 canvas. Starts loading the frame cache. */
-bool clip_open(Clip *c, const char *name, const wchar_t *path, const ClipKey *key, int pct, bool parked);
+bool clip_open(Clip *c, const char *name, const wchar_t *path, Asset *asset, const ClipKey *key, int pct, bool parked);
 void clip_close(Clip *c);
 /* Park / unpark. Unparking restarts at frame 0 (decoded, not presented). */
 void clip_park(Clip *c);

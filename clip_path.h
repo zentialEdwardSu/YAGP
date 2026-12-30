@@ -5,6 +5,9 @@
 #include <stddef.h>
 #include <wchar.h>
 
+bool clip_valid_name(const wchar_t *rel);
+bool clip_name_equal(const wchar_t *a, const wchar_t *b);
+
 /* Resolves a script's relative clip path (UTF-8, '/' or '\' separators)
  * against the folder of the overlay's main GIF. Only that folder and its
  * subfolders are reachable: absolute paths, drive letters, UNC paths, ".."

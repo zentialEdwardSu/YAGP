@@ -1,5 +1,5 @@
 /* Colour-key and scale prompts built from in-memory dialog templates (no .rc file). */
-#include "app.h"
+#include "cli.h"
 #include "gif_stream.h"
 #include "i18n.h"
 
@@ -17,19 +17,22 @@ typedef struct KeyPrompt {
 
 static WORD *align_dword(WORD *p)
 {
-    while ((ULONG_PTR)p & 3) *p++ = 0;
+    while ((ULONG_PTR)p & 3)
+        *p++ = 0;
     return p;
 }
 
 static WORD *put_str(WORD *p, const wchar_t *s)
 {
-    do { *p++ = (WORD)*s; } while (*s++);
+    do {
+        *p++ = (WORD)*s;
+    } while (*s++);
     return p;
 }
 
 /* Either cls_atom (0x0080 button, 0x0081 edit, 0x0082 static) or cls_name is used. */
-static WORD *put_item_ex(WORD *p, DWORD style, short x, short y, short cx, short cy,
-                         WORD id, WORD cls_atom, const wchar_t *cls_name, const wchar_t *text)
+static WORD *put_item_ex(WORD *p, DWORD style, short x, short y, short cx, short cy, WORD id, WORD cls_atom,
+                         const wchar_t *cls_name, const wchar_t *text)
 {
     p = align_dword(p);
     DLGITEMTEMPLATE *it = (DLGITEMTEMPLATE *)p;
@@ -52,16 +55,15 @@ static WORD *put_item_ex(WORD *p, DWORD style, short x, short y, short cx, short
     return p;
 }
 
-static WORD *put_item(WORD *p, DWORD style, short x, short y, short cx, short cy,
-                      WORD id, WORD cls, const wchar_t *text)
+static WORD *put_item(WORD *p, DWORD style, short x, short y, short cx, short cy, WORD id, WORD cls,
+                      const wchar_t *text)
 {
     return put_item_ex(p, style, x, y, cx, cy, id, cls, NULL, text);
 }
 
 static WORD *put_header(DLGTEMPLATE *tpl, WORD items, short cx, short cy, const wchar_t *title)
 {
-    tpl->style = DS_MODALFRAME | DS_SHELLFONT | DS_CENTER | DS_SETFOREGROUND |
-                 WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    tpl->style = DS_MODALFRAME | DS_SHELLFONT | DS_CENTER | DS_SETFOREGROUND | WS_POPUP | WS_CAPTION | WS_SYSMENU;
     tpl->dwExtendedStyle = WS_EX_TOPMOST;
     tpl->cdit = items;
     tpl->cx = cx;
@@ -131,19 +133,16 @@ bool app_prompt_color_key(uint32_t *rgb, int *tolerance)
     DLGTEMPLATE *tpl = (DLGTEMPLATE *)storage;
     WORD *p = put_header(tpl, 6, 200, 80, TXT_DLG_KEY_TITLE);
 
-    p = put_item(p, SS_LEFT, 7, 7, 186, 9, (WORD)-1, 0x0082,
-                 TXT_DLG_KEY_COLOR);
-    p = put_item(p, ES_LEFT | ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 7, 18, 186, 14,
-                 IDC_HEX, 0x0081, L"");
+    p = put_item(p, SS_LEFT, 7, 7, 186, 9, (WORD)-1, 0x0082, TXT_DLG_KEY_COLOR);
+    p = put_item(p, ES_LEFT | ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 7, 18, 186, 14, IDC_HEX, 0x0081, L"");
     p = put_item(p, SS_LEFT, 7, 40, 120, 9, (WORD)-1, 0x0082, TXT_DLG_KEY_TOLERANCE);
-    p = put_item(p, ES_LEFT | ES_NUMBER | WS_BORDER | WS_TABSTOP, 130, 37, 63, 14,
-                 IDC_TOL, 0x0081, L"");
+    p = put_item(p, ES_LEFT | ES_NUMBER | WS_BORDER | WS_TABSTOP, 130, 37, 63, 14, IDC_TOL, 0x0081, L"");
     p = put_item(p, BS_DEFPUSHBUTTON | WS_TABSTOP, 88, 59, 50, 14, IDOK, 0x0080, TXT_OK);
-    p = put_item(p, BS_PUSHBUTTON | WS_TABSTOP, 143, 59, 50, 14, IDCANCEL, 0x0080, TXT_CANCEL);
+    (void)put_item(p, BS_PUSHBUTTON | WS_TABSTOP, 143, 59, 50, 14, IDCANCEL, 0x0080, TXT_CANCEL);
 
     KeyPrompt kp = {*rgb, *tolerance};
     app_modal_begin();
-    INT_PTR r = DialogBoxIndirectParamW(g_app.instance, tpl, g_app.tray_hwnd, key_proc, (LPARAM)&kp);
+    INT_PTR r = DialogBoxIndirectParamW(g_cli.instance, tpl, g_cli.tray_hwnd, key_proc, (LPARAM)&kp);
     app_modal_end();
     if (r != IDOK) return false;
     *rgb = kp.rgb;
@@ -263,12 +262,26 @@ static LRESULT CALLBACK slider_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return DLGC_WANTARROWS; /* Tab, Enter and Esc stay with the dialog. */
     case WM_KEYDOWN:
         switch (wp) {
-        case VK_LEFT: case VK_DOWN: slider_set(hwnd, st, st->pos - 1, true); break;
-        case VK_RIGHT: case VK_UP: slider_set(hwnd, st, st->pos + 1, true); break;
-        case VK_PRIOR: slider_set(hwnd, st, st->pos + 25, true); break;
-        case VK_NEXT: slider_set(hwnd, st, st->pos - 25, true); break;
-        case VK_HOME: slider_set(hwnd, st, APP_SCALE_MIN, true); break;
-        case VK_END: slider_set(hwnd, st, APP_SCALE_MAX, true); break;
+        case VK_LEFT:
+        case VK_DOWN:
+            slider_set(hwnd, st, st->pos - 1, true);
+            break;
+        case VK_RIGHT:
+        case VK_UP:
+            slider_set(hwnd, st, st->pos + 1, true);
+            break;
+        case VK_PRIOR:
+            slider_set(hwnd, st, st->pos + 25, true);
+            break;
+        case VK_NEXT:
+            slider_set(hwnd, st, st->pos - 25, true);
+            break;
+        case VK_HOME:
+            slider_set(hwnd, st, APP_SCALE_MIN, true);
+            break;
+        case VK_END:
+            slider_set(hwnd, st, APP_SCALE_MAX, true);
+            break;
         }
         return 0;
     case WM_LBUTTONDOWN:
@@ -301,7 +314,8 @@ static LRESULT CALLBACK slider_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         slider_paint(hwnd, st);
         return 0;
     }
-    return DefWindowProcW(hwnd, msg, wp, lp);
+    /* Ownership of st allocated in WM_NCCREATE is transferred to GWLP_USERDATA and freed in WM_NCDESTROY. */
+    return DefWindowProcW(hwnd, msg, wp, lp); /* NOLINT(clang-analyzer-unix.Malloc) */
 }
 
 static bool register_slider_class(void)
@@ -312,7 +326,7 @@ static bool register_slider_class(void)
     memset(&wc, 0, sizeof(wc));
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = slider_proc;
-    wc.hInstance = g_app.instance;
+    wc.hInstance = g_cli.instance;
     wc.hCursor = LoadCursorW(NULL, IDC_HAND);
     wc.lpszClassName = SLIDER_CLASS;
     registered = RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
@@ -430,12 +444,11 @@ bool app_prompt_scale(int *pct, void (*preview)(int pct, void *ctx), void *ctx)
 
     p = put_item(p, SS_LEFT, 7, 7, 206, 9, (WORD)-1, 0x0082, TXT_DLG_SCALE_HINT);
     p = put_item_ex(p, WS_TABSTOP, 4, 18, 212, 20, IDC_SLIDER, 0, SLIDER_CLASS, L"");
-    p = put_item(p, ES_RIGHT | ES_NUMBER | WS_BORDER | WS_TABSTOP, 7, 43, 34, 14,
-                 IDC_PCT, 0x0081, L"");
+    p = put_item(p, ES_RIGHT | ES_NUMBER | WS_BORDER | WS_TABSTOP, 7, 43, 34, 14, IDC_PCT, 0x0081, L"");
     p = put_item(p, SS_LEFT, 44, 46, 100, 9, (WORD)-1, 0x0082, L"%   (5 – 250)");
     p = put_item(p, BS_PUSHBUTTON | WS_TABSTOP, 7, 64, 50, 14, IDC_RESET, 0x0080, L"100%");
     p = put_item(p, BS_DEFPUSHBUTTON | WS_TABSTOP, 108, 64, 50, 14, IDOK, 0x0080, TXT_OK);
-    p = put_item(p, BS_PUSHBUTTON | WS_TABSTOP, 163, 64, 50, 14, IDCANCEL, 0x0080, TXT_CANCEL);
+    (void)put_item(p, BS_PUSHBUTTON | WS_TABSTOP, 163, 64, 50, 14, IDCANCEL, 0x0080, TXT_CANCEL);
 
     ScalePrompt sp;
     memset(&sp, 0, sizeof(sp));
@@ -443,7 +456,7 @@ bool app_prompt_scale(int *pct, void (*preview)(int pct, void *ctx), void *ctx)
     sp.preview = preview;
     sp.ctx = ctx;
     app_modal_begin();
-    INT_PTR r = DialogBoxIndirectParamW(g_app.instance, tpl, g_app.tray_hwnd, scale_proc, (LPARAM)&sp);
+    INT_PTR r = DialogBoxIndirectParamW(g_cli.instance, tpl, g_cli.tray_hwnd, scale_proc, (LPARAM)&sp);
     app_modal_end();
     if (r != IDOK) {
         if (sp.value != sp.original) preview(sp.original, ctx); /* Revert the live preview. */

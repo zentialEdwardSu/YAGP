@@ -7,7 +7,9 @@
  * (x, y) -> (x*m[0] + y*m[2] + m[4], x*m[1] + y*m[3] + m[5]).
  * Pure maths shared by the overlay (layout, hit tests) and the tests; the
  * renderer animates the same matrices on the DWM side. */
-typedef struct Xform { double m[6]; } Xform;
+typedef struct Xform {
+    double m[6];
+} Xform;
 
 /* A transition from `from` to `to` over duration seconds starting at t0:
  * value = from + (to - from) * (c[0] + c[1]u + c[2]u^2 + c[3]u^3), u = elapsed

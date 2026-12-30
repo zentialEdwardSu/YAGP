@@ -1,5 +1,8 @@
-#include "app.h"
+#include "cli.h"
+#include "cli_state.h"
+#include "yagp.h"
 #include "group.h"
+#include "compose.h"
 #include "applog.h"
 #include "config.h"
 #include "cursor_hook.h"
@@ -19,13 +22,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
-#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
-#endif
-
 #define TRAY_CLASS L"YAGP.Tray"
 #define INSTANCE_MUTEX L"Local\\YAGP.SingleInstance"
-#define COPYDATA_ADD_FILES 0x59414750u   /* 'YAGP': paths from a second instance */
+#define COPYDATA_ADD_FILES 0x59414750u /* 'YAGP': paths from a second instance */
 #define COPYDATA_PICK_RESULT 0x5941504Bu /* 'YAPK': paths from the --pick helper */
 #define WM_TRAY (WM_APP + 1)
 /* Logging stopped by itself (session limit or a write error): show the balloon.
@@ -33,7 +32,7 @@
 #define WM_APP_LOG_STOPPED (WM_APP + 6)
 #define TRAY_UID 1
 
-enum { TIMER_MODAL_TICK = 1, TIMER_SAVE, TIMER_DEVICE_RETRY };
+enum { TIMER_MODAL_TICK = 1, TIMER_SAVE };
 enum {
     TRAY_CMD_ADD = 1,
     TRAY_CMD_PAUSE_ALL,
@@ -45,111 +44,43 @@ enum {
     TRAY_CMD_GROUP_IMPORT = 20,
     TRAY_CMD_GROUP_CREATE,
     TRAY_CMD_OVERLAY_BASE = 1000,
-    TRAY_CMD_GROUP_BASE = 1000000,   /* + group index * 4 + action */
-    TRAY_CMD_LEADER_BASE = 2000000   /* + leader overlay id */
+    TRAY_CMD_GROUP_BASE = 1000000, /* + group index * 4 + action */
+    TRAY_CMD_LEADER_BASE = 2000000 /* + leader overlay id */
 };
 #define GROUP_ACTION_HIDE 0
 #define GROUP_ACTION_REMOVE 1
 #define GROUP_MENU_SPAN 4
 
-App g_app;
+Cli g_cli;
+static Yagp *engine;
 static int s_cascade;
-
-/* ---- timing -------------------------------------------------------------- */
-
-int64_t app_now(void)
-{
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return t.QuadPart;
-}
-
-uint64_t app_uid_alloc(void)
-{
-    if (!g_app.next_uid) g_app.next_uid = 1;
-    return g_app.next_uid++;
-}
-
-void app_reschedule(void)
-{
-    int64_t earliest = INT64_MAX;
-    for (Overlay *o = g_app.overlays; o; o = o->next) {
-        int64_t t = overlay_deadline(o);
-        if (t < earliest) earliest = t;
-    }
-    if (earliest == INT64_MAX) {
-        /* Nothing animating: the thread blocks until a message arrives. */
-        CancelWaitableTimer(g_app.frame_timer);
-        return;
-    }
-    int64_t wait = earliest - app_now();
-    if (wait < 0) wait = 0;
-    LARGE_INTEGER due;
-    /* Negative = relative, in 100 ns units. -1 still fires immediately. */
-    due.QuadPart = -(wait * 10000000 / g_app.qpc_freq) - 1;
-    SetWaitableTimer(g_app.frame_timer, &due, 0, NULL, NULL, FALSE);
-}
-
-static void recover_device(void)
-{
-    for (Overlay *o = g_app.overlays; o; o = o->next) overlay_detach_surface(o);
-    render_device_destroy(g_app.device);
-    g_app.device = render_device_create();
-    if (!g_app.device) {
-        log_error("device recreation failed; retrying in 2 s");
-        SetTimer(g_app.tray_hwnd, TIMER_DEVICE_RETRY, 2000, NULL);
-        return;
-    }
-    KillTimer(g_app.tray_hwnd, TIMER_DEVICE_RETRY);
-    log_info("D3D11 device recreated");
-    for (Overlay *o = g_app.overlays; o; o = o->next) {
-        overlay_attach_surface(o);
-        o->next_frame = app_now();
-    }
-}
-
-static void app_tick(void)
-{
-    if (!g_app.device || render_device_lost(g_app.device)) {
-        log_warn("device lost; recreating");
-        recover_device();
-        app_reschedule();
-        return;
-    }
-    int64_t now = app_now();
-    int64_t slack = g_app.qpc_freq / 1000;
-    bool moved = false;
-    for (Overlay *o = g_app.overlays; o; o = o->next) {
-        if (overlay_service(o, now, slack)) moved = true;
-        if (o->dragging) moved = true;
-    }
-    /* Only when something moved, so an idle tray still does no work. */
-    if (moved || overlay_peers_dirty()) overlay_update_contacts();
-    if (render_device_lost(g_app.device)) recover_device();
-    app_reschedule();
-}
 
 /* Menus, dialogs and window drags run nested message loops that bypass our
  * MsgWaitForMultipleObjects; a coarse USER timer keeps animations moving. */
-void app_modal_begin(void)
+static void cli_modal_begin(void)
 {
-    if (g_app.modal_depth++ == 0) SetTimer(g_app.tray_hwnd, TIMER_MODAL_TICK, USER_TIMER_MINIMUM, NULL);
+    if (g_cli.modal_depth++ == 0) SetTimer(g_cli.tray_hwnd, TIMER_MODAL_TICK, USER_TIMER_MINIMUM, NULL);
 }
 
-void app_modal_end(void)
+static void cli_modal_end(void)
 {
-    if (g_app.modal_depth > 0 && --g_app.modal_depth == 0) KillTimer(g_app.tray_hwnd, TIMER_MODAL_TICK);
+    if (g_cli.modal_depth > 0) {
+        --g_cli.modal_depth;
+        if (g_cli.modal_depth == 0) KillTimer(g_cli.tray_hwnd, TIMER_MODAL_TICK);
+    }
 }
 
 /* ---- persistence --------------------------------------------------------- */
 
 static void save_now(void)
 {
-    KillTimer(g_app.tray_hwnd, TIMER_SAVE);
-    if (!g_app.persist) return;
+    KillTimer(g_cli.tray_hwnd, TIMER_SAVE);
+    if (!g_cli.persist) return;
     int group_count = 0, count = 0;
-    for (Group *g = g_app.groups; g; g = g->next) ++group_count;
-    for (Overlay *o = g_app.overlays; o; o = o->next) ++count;
+    for (Group *g = g_app.groups; g; g = g->next)
+        ++group_count;
+    for (Overlay *o = g_app.overlays; o; o = o->next)
+        ++count;
     GroupConfig *groups = group_count ? (GroupConfig *)calloc((size_t)group_count, sizeof(*groups)) : NULL;
     OverlayConfig *entries = count ? (OverlayConfig *)malloc((size_t)count * sizeof(*entries)) : NULL;
     if ((group_count && !groups) || (count && !entries)) {
@@ -166,49 +97,36 @@ static void save_now(void)
         ++gi;
     }
     int i = 0;
-    for (Overlay *o = g_app.overlays; o; o = o->next) overlay_to_config(o, &entries[i++]);
+    for (Overlay *o = g_app.overlays; o; o = o->next)
+        overlay_to_config(o, &entries[i++]);
     ConfigSave data = {groups, group_count, entries, count};
     config_save(&data);
     free(groups);
     free(entries);
 }
 
-void app_changed(void)
+static void cli_changed(void)
 {
-    app_reschedule();
     /* Debounce: drags and menu toggles can arrive in bursts. */
-    if (g_app.persist) SetTimer(g_app.tray_hwnd, TIMER_SAVE, 1000, NULL);
+    if (g_cli.persist) SetTimer(g_cli.tray_hwnd, TIMER_SAVE, 1000, NULL);
 }
 
 /* ---- overlays ------------------------------------------------------------ */
 
-static void link_overlay(Overlay *o)
-{
-    Overlay **tail = &g_app.overlays;
-    while (*tail) tail = &(*tail)->next;
-    *tail = o;
-}
-
 static void add_overlay_from_path(const wchar_t *path, void *ctx)
 {
     (void)ctx;
-    OverlayConfig cfg;
-    memset(&cfg, 0, sizeof(cfg));
+    const wchar_t *ext = wcsrchr(path, L'.');
+    if (ext && !_wcsicmp(ext, L".compose")) {
+        wchar_t err[512] = {0};
+        if (!group_import_compose(path, err, ARRAYSIZE(err))) app_notify(TXT_GROUP_IMPORT_TITLE, err);
+        return;
+    }
+    OverlayConfig cfg = {0};
     cfg.path = path;
     cfg.scale_pct = 100;
     cfg.topmost = true;
-    cfg.key_tolerance = 16;
-    Overlay *o = overlay_create(&cfg, false, s_cascade++);
-    if (!o) {
-        app_error(TXT_ERR_OPEN_GIF_ADD, path);
-        return;
-    }
-    link_overlay(o);
-    overlay_announce(o, true);
-    /* Its script was started before it was linked, so the mouse hook could
-     * not see its subscriptions yet. */
-    overlay_refresh_hook();
-    app_changed();
+    if (!app_add_character(&cfg, NULL)) app_error(TXT_ERR_OPEN_GIF_ADD, path);
 }
 
 #define RESTORE_MAX 256
@@ -244,14 +162,11 @@ static void restore_overlay(const OverlayConfig *cfg, void *ctx)
         log_warn("skipping missing GIF: %s", applog_u8(cfg->path, u8, sizeof(u8)));
         return;
     }
-    OverlayConfig copy = *cfg;
-    copy.defer_script = true;
-    Overlay *o = overlay_create(&copy, true, s_cascade++);
+    Overlay *o = overlay_create(cfg, true, s_cascade++);
     if (!o) return;
-    if (cfg->uid) o->uid = cfg->uid;
     bump_uid(o->uid);
     if (cfg->group_uid) o->group = group_find_uid(cfg->group_uid);
-    link_overlay(o);
+    app_link_overlay(o);
     s_restore[s_restore_n].o = o;
     s_restore[s_restore_n].leader_uid = cfg->leader_uid;
     ++s_restore_n;
@@ -270,12 +185,11 @@ static void finish_restore(void)
                 break;
             }
         }
-        if (leader && leader != o && !leader->leader && !overlay_has_followers(o))
-            o->leader = leader;
+        if (leader && leader != o && !leader->leader && !overlay_has_followers(o)) o->leader = leader;
     }
     for (int i = 0; i < s_restore_n; ++i) {
         Overlay *o = s_restore[i].o;
-        if (!o->leader && o->script_spec && *o->script_spec) overlay_set_script(o, o->script_spec);
+        overlay_start_script(o);
         overlay_refresh_visibility(o);
     }
     Group *g = g_app.groups;
@@ -288,36 +202,11 @@ static void finish_restore(void)
     overlay_refresh_hook();
 }
 
-void app_remove_overlay(Overlay *o)
+static void cli_removing(Overlay *o)
 {
-    if (g_app.pick_target == o) { /* A pending "replace" for it becomes meaningless. */
-        g_app.pick_target = NULL;
-        g_app.pick_id = 0;
-    }
-    Group *group = o->group;
-    if (overlay_has_followers(o)) overlay_leader_removed(o);
-    for (Overlay **p = &g_app.overlays; *p; p = &(*p)->next) {
-        if (*p == o) {
-            *p = o->next;
-            o->next = NULL;
-            if (!o->hidden && !(group && group->hidden)) overlay_announce(o, false);
-            char u8[MAX_PATH * 4];
-            log_info("removed GIF #%d: %s", o->id, applog_u8(overlay_name(o), u8, sizeof(u8)));
-            overlay_destroy(o);
-            break;
-        }
-    }
-    group_after_member_removed(group);
-    overlay_refresh_hook();
-    app_changed();
-}
-
-static void destroy_all_overlays(void)
-{
-    while (g_app.overlays) {
-        Overlay *o = g_app.overlays;
-        g_app.overlays = o->next;
-        overlay_destroy(o);
+    if (g_cli.pick_target == o) { /* A pending "replace" for it becomes meaningless. */
+        g_cli.pick_target = NULL;
+        g_cli.pick_id = 0;
     }
 }
 
@@ -326,12 +215,12 @@ static void destroy_all_overlays(void)
 UINT app_track_menu(HMENU menu, int x, int y)
 {
     /* Required so the menu closes when the user clicks elsewhere (KB135788). */
-    SetForegroundWindow(g_app.tray_hwnd);
+    SetForegroundWindow(g_cli.tray_hwnd);
     app_modal_begin();
-    UINT cmd = (UINT)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                                      x, y, g_app.tray_hwnd, NULL);
+    UINT cmd =
+        (UINT)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, x, y, g_cli.tray_hwnd, NULL);
     app_modal_end();
-    PostMessageW(g_app.tray_hwnd, WM_NULL, 0, 0);
+    PostMessageW(g_cli.tray_hwnd, WM_NULL, 0, 0);
     return cmd;
 }
 
@@ -339,7 +228,7 @@ UINT app_track_menu(HMENU menu, int x, int y)
  * GetOpenFileName loads ~100 shell DLLs, third-party shell extensions and ~20
  * threads, and none of it is unloaded afterwards (measured: private memory
  * 3 MB -> 18 MB, working set 16 MB -> 72 MB). The dialog therefore runs in
- * "yagp.exe --pick <add|replace|script> <id>" (or "--pick newscript <id>
+ * "yagp_cli.exe --pick <add|replace|script> <id>" (or "--pick newscript <id>
  * <RESOURCE> <file name>" for "new script from preset"), which sends the chosen
  * paths back with
  * WM_COPYDATA and exits. The tray process stays small and keeps animating
@@ -347,12 +236,12 @@ UINT app_track_menu(HMENU menu, int x, int y)
 
 static void pick_close(void)
 {
-    if (g_app.pick_process) {
-        CloseHandle(g_app.pick_process);
+    if (g_cli.pick_process) {
+        CloseHandle(g_cli.pick_process);
         log_debug("picker helper exited");
     }
-    g_app.pick_process = NULL;
-    g_app.pick_pid = 0;
+    g_cli.pick_process = NULL;
+    g_cli.pick_pid = 0;
 }
 
 /* Brings an already open picker to the front instead of opening a second one. */
@@ -370,27 +259,34 @@ static BOOL CALLBACK focus_pick_window(HWND hwnd, LPARAM pid)
 static const wchar_t *pick_verb(PickKind kind)
 {
     switch (kind) {
-    case PICK_REPLACE: return L"replace";
-    case PICK_SCRIPT: return L"script";
-    case PICK_NEW_SCRIPT: return L"newscript";
-    case PICK_LOG_DIR: return L"logdir";
-    case PICK_GROUP: return L"group";
-    case PICK_GROUP_CREATE: return L"groupcreate";
-    default: return L"add";
+    case PICK_REPLACE:
+        return L"replace";
+    case PICK_SCRIPT:
+        return L"script";
+    case PICK_NEW_SCRIPT:
+        return L"newscript";
+    case PICK_LOG_DIR:
+        return L"logdir";
+    case PICK_GROUP:
+        return L"group";
+    case PICK_GROUP_CREATE:
+        return L"groupcreate";
+    default:
+        return L"add";
     }
 }
 
 /* extra: further quoted arguments for the helper, or NULL. */
 static void launch_picker(PickKind kind, Overlay *target, const wchar_t *extra)
 {
-    if (g_app.pick_process && WaitForSingleObject(g_app.pick_process, 0) == WAIT_TIMEOUT) {
-        if ((int)kind == g_app.pick_kind && target == g_app.pick_target) {
-            AllowSetForegroundWindow(g_app.pick_pid);
-            EnumWindows(focus_pick_window, (LPARAM)g_app.pick_pid);
-            log_debug("picker already open (pid %lu)", (unsigned long)g_app.pick_pid);
+    if (g_cli.pick_process && WaitForSingleObject(g_cli.pick_process, 0) == WAIT_TIMEOUT) {
+        if ((int)kind == g_cli.pick_kind && target == g_cli.pick_target) {
+            AllowSetForegroundWindow(g_cli.pick_pid);
+            EnumWindows(focus_pick_window, (LPARAM)g_cli.pick_pid);
+            log_debug("picker already open (pid %lu)", (unsigned long)g_cli.pick_pid);
             return;
         }
-        TerminateProcess(g_app.pick_process, 0); /* A different request supersedes it. */
+        TerminateProcess(g_cli.pick_process, 0); /* A different request supersedes it. */
     }
     pick_close();
 
@@ -401,8 +297,8 @@ static void launch_picker(PickKind kind, Overlay *target, const wchar_t *extra)
         return;
     }
     /* Unguessable-enough id so stale or forged results are ignored. */
-    uint64_t id = (uint64_t)app_now() * 6364136223846793005ull ^ (GetTickCount64() << 21) ^
-                  (uint64_t)GetCurrentProcessId();
+    uint64_t id =
+        (uint64_t)app_now() * 6364136223846793005ull ^ (GetTickCount64() << 21) ^ (uint64_t)GetCurrentProcessId();
     if (!id) id = 1;
     _snwprintf_s(cmd, ARRAYSIZE(cmd), _TRUNCATE, L"\"%s\" --pick %s %016llx%s%s", exe, pick_verb(kind),
                  (unsigned long long)id, extra ? L" " : L"", extra ? extra : L"");
@@ -414,8 +310,7 @@ static void launch_picker(PickKind kind, Overlay *target, const wchar_t *extra)
     if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
         DWORD err = GetLastError();
         char u8[MAX_PATH * 4];
-        log_error("cannot start file picker: %s (error %lu)", applog_u8(exe, u8, sizeof(u8)),
-                  (unsigned long)err);
+        log_error("cannot start file picker: %s (error %lu)", applog_u8(exe, u8, sizeof(u8)), (unsigned long)err);
         app_error(TXT_ERR_PICKER, exe);
         return;
     }
@@ -424,11 +319,11 @@ static void launch_picker(PickKind kind, Overlay *target, const wchar_t *extra)
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     log_info("picker start: %s (pid %lu)", pick_verb(kind), (unsigned long)pi.dwProcessId);
-    g_app.pick_process = pi.hProcess;
-    g_app.pick_pid = pi.dwProcessId;
-    g_app.pick_id = id;
-    g_app.pick_kind = (int)kind;
-    g_app.pick_target = target;
+    g_cli.pick_process = pi.hProcess;
+    g_cli.pick_pid = pi.dwProcessId;
+    g_cli.pick_id = id;
+    g_cli.pick_kind = (int)kind;
+    g_cli.pick_target = target;
 }
 
 void app_pick_files(PickKind kind, Overlay *target)
@@ -477,12 +372,13 @@ static void handle_pick_result(const COPYDATASTRUCT *cds)
     if (cds->cbData < sizeof(uint64_t) + 2 * sizeof(wchar_t) || (cds->cbData - sizeof(uint64_t)) % 2) return;
     uint64_t id;
     memcpy(&id, cds->lpData, sizeof(id));
-    if (!g_app.pick_id || id != g_app.pick_id) return;
-    g_app.pick_id = 0; /* One result per pick. */
+    if (!g_cli.pick_id || id != g_cli.pick_id) return;
+    g_cli.pick_id = 0; /* One result per pick. */
     const wchar_t *p = (const wchar_t *)((const uint8_t *)cds->lpData + sizeof(uint64_t));
-    const wchar_t *end = p + (cds->cbData - sizeof(uint64_t)) / sizeof(wchar_t);
+    size_t nchars = (cds->cbData - sizeof(uint64_t)) / sizeof(wchar_t);
+    const wchar_t *end = p + nchars;
     if (end[-1] != 0) return;
-    if (g_app.pick_kind == PICK_LOG_DIR) {
+    if (g_cli.pick_kind == PICK_LOG_DIR) {
         if (!*p) {
             log_debug("picker returned no path");
             return;
@@ -494,13 +390,12 @@ static void handle_pick_result(const COPYDATASTRUCT *cds)
         DWORD err = 0;
         if (!applog_start(p, &err)) {
             char u8[MAX_PATH * 4];
-            log_error("cannot create log file in %s (error %lu)", applog_u8(p, u8, sizeof(u8)),
-                      (unsigned long)err);
+            log_error("cannot create log file in %s (error %lu)", applog_u8(p, u8, sizeof(u8)), (unsigned long)err);
             app_error(TXT_ERR_LOG_OPEN, p);
         }
         return;
     }
-    if (g_app.pick_kind == PICK_GROUP) {
+    if (g_cli.pick_kind == PICK_GROUP) {
         if (!*p) {
             log_debug("picker returned no compose file");
             return;
@@ -514,7 +409,7 @@ static void handle_pick_result(const COPYDATASTRUCT *cds)
         }
         return;
     }
-    if (g_app.pick_kind == PICK_GROUP_CREATE) {
+    if (g_cli.pick_kind == PICK_GROUP_CREATE) {
         if (!*p) {
             log_debug("picker returned no compose template path");
             return;
@@ -528,19 +423,19 @@ static void handle_pick_result(const COPYDATASTRUCT *cds)
         }
         return;
     }
-    if (g_app.pick_kind == PICK_REPLACE) {
-        if (g_app.pick_target && *p) {
+    if (g_cli.pick_kind == PICK_REPLACE) {
+        if (g_cli.pick_target && *p) {
             char u8[MAX_PATH * 4];
             log_info("picker result: replace %s", applog_u8(p, u8, sizeof(u8)));
-            overlay_replace(g_app.pick_target, p);
+            overlay_replace(g_cli.pick_target, p, NULL);
         }
         return;
     }
-    if (g_app.pick_kind == PICK_SCRIPT || g_app.pick_kind == PICK_NEW_SCRIPT) {
-        if (g_app.pick_target && *p) {
+    if (g_cli.pick_kind == PICK_SCRIPT || g_cli.pick_kind == PICK_NEW_SCRIPT) {
+        if (g_cli.pick_target && *p) {
             char u8[MAX_PATH * 4];
             log_info("picker result: script %s", applog_u8(p, u8, sizeof(u8)));
-            overlay_set_script(g_app.pick_target, p);
+            overlay_set_script(g_cli.pick_target, p);
             app_changed();
         }
         return;
@@ -768,13 +663,14 @@ static int run_picker(int argc, wchar_t **argv)
     ofn.lpstrFilter = script ? TXT_FILTER_LUA : TXT_FILTER_MEDIA;
     ofn.lpstrFile = buf;
     ofn.nMaxFile = cap;
-    ofn.lpstrTitle = script ? TXT_TITLE_PICK_SCRIPT
-                            : multi ? TXT_TITLE_ADD_MEDIA : TXT_TITLE_REPLACE_MEDIA;
-    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY |
-                (multi ? OFN_ALLOWMULTISELECT : 0);
+    ofn.lpstrTitle = script ? TXT_TITLE_PICK_SCRIPT : multi ? TXT_TITLE_ADD_MEDIA : TXT_TITLE_REPLACE_MEDIA;
+    ofn.Flags =
+        OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | (multi ? OFN_ALLOWMULTISELECT : 0);
     if (!GetOpenFileNameW(&ofn)) {
-        if (CommDlgExtendedError() == FNERR_BUFFERTOOSMALL) MessageBoxW(NULL, TXT_ERR_TOO_MANY_FILES, L"YAGP", MB_OK | MB_ICONWARNING);
-        else rc = 0; /* Cancelled. */
+        if (CommDlgExtendedError() == FNERR_BUFFERTOOSMALL)
+            MessageBoxW(NULL, TXT_ERR_TOO_MANY_FILES, L"YAGP", MB_OK | MB_ICONWARNING);
+        else
+            rc = 0; /* Cancelled. */
         goto done;
     }
 
@@ -788,7 +684,8 @@ static int run_picker(int argc, wchar_t **argv)
     if (!several) {
         need += dir_len + 1;
     } else {
-        for (const wchar_t *n = name; *n; n += wcslen(n) + 1) need += dir_len + sep + wcslen(n) + 1;
+        for (const wchar_t *n = name; *n; n += wcslen(n) + 1)
+            need += dir_len + sep + wcslen(n) + 1;
     }
     out = (wchar_t *)malloc(need * sizeof(wchar_t));
     if (!out) goto done;
@@ -820,11 +717,11 @@ static void tray_icon_data(NOTIFYICONDATAW *nid)
 {
     memset(nid, 0, sizeof(*nid));
     nid->cbSize = sizeof(*nid);
-    nid->hWnd = g_app.tray_hwnd;
+    nid->hWnd = g_cli.tray_hwnd;
     nid->uID = TRAY_UID;
 }
 
-bool app_notify(const wchar_t *title, const wchar_t *text)
+static bool cli_notify(const wchar_t *title, const wchar_t *text)
 {
     NOTIFYICONDATAW nid;
     tray_icon_data(&nid);
@@ -835,12 +732,12 @@ bool app_notify(const wchar_t *title, const wchar_t *text)
     return Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE;
 }
 
-void app_error(const wchar_t *fmt, const wchar_t *arg)
+static void cli_error(const wchar_t *fmt, const wchar_t *arg)
 {
     wchar_t text[1024];
     _snwprintf_s(text, ARRAYSIZE(text), _TRUNCATE, fmt, arg);
     app_modal_begin();
-    MessageBoxW(g_app.tray_hwnd, text, L"YAGP", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+    MessageBoxW(g_cli.tray_hwnd, text, L"YAGP", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
     app_modal_end();
 }
 
@@ -849,7 +746,7 @@ void app_error(const wchar_t *fmt, const wchar_t *arg)
 static void log_stopped_cb(void *ctx)
 {
     (void)ctx;
-    if (g_app.tray_hwnd) PostMessageW(g_app.tray_hwnd, WM_APP_LOG_STOPPED, 0, 0);
+    if (g_cli.tray_hwnd) PostMessageW(g_cli.tray_hwnd, WM_APP_LOG_STOPPED, 0, 0);
 }
 
 /* app.ico (resource 1, from specturebot.png) at the small-icon size, so the
@@ -857,7 +754,7 @@ static void log_stopped_cb(void *ctx)
 static HICON make_tray_icon(void)
 {
     int size = GetSystemMetrics(SM_CXSMICON);
-    HICON icon = (HICON)LoadImageW(g_app.instance, MAKEINTRESOURCEW(1), IMAGE_ICON, size, size, LR_DEFAULTCOLOR);
+    HICON icon = (HICON)LoadImageW(g_cli.instance, MAKEINTRESOURCEW(1), IMAGE_ICON, size, size, LR_DEFAULTCOLOR);
     return icon ? icon : LoadIconW(NULL, IDI_APPLICATION);
 }
 
@@ -867,7 +764,7 @@ static void tray_add_icon(void)
     tray_icon_data(&nid);
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     nid.uCallbackMessage = WM_TRAY;
-    nid.hIcon = g_app.tray_icon;
+    nid.hIcon = g_cli.tray_icon;
     wcsncpy_s(nid.szTip, ARRAYSIZE(nid.szTip), TXT_TRAY_TIP, _TRUNCATE);
     BOOL added = Shell_NotifyIconW(NIM_ADD, &nid);
     if (added) {
@@ -884,8 +781,10 @@ static void tray_remove_icon(void)
 {
     NOTIFYICONDATAW nid;
     tray_icon_data(&nid);
-    if (Shell_NotifyIconW(NIM_DELETE, &nid)) log_debug("tray icon removed");
-    else log_warn("tray icon remove failed (error %lu)", (unsigned long)GetLastError());
+    if (Shell_NotifyIconW(NIM_DELETE, &nid))
+        log_debug("tray icon removed");
+    else
+        log_warn("tray icon remove failed (error %lu)", (unsigned long)GetLastError());
 }
 
 /* ---- tray menu ----------------------------------------------------------- */
@@ -941,6 +840,18 @@ static void autostart_set(bool enable)
     }
 }
 
+/* Preserve an existing opt-in only for a same-directory upgrade. Leave
+ * commands with arguments and other installations alone. */
+static void migrate_autostart(void)
+{
+    wchar_t current[MAX_PATH * 4 + 2], have[MAX_PATH * 4 + 2];
+    if (!autostart_command(current, ARRAYSIZE(current))) return;
+    DWORD bytes = sizeof(have);
+    if (RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ, NULL, have, &bytes) == ERROR_SUCCESS &&
+        cli_legacy_startup(current, have))
+        autostart_set(true);
+}
+
 /* ---- delete all data --------------------------------------------------------
  * Removes everything YAGP leaves on the machine: config, frame cache and the
  * autostart entry (whatever exe it points at). */
@@ -955,27 +866,27 @@ static void clear_config(void)
     _snwprintf_s(text, ARRAYSIZE(text), _TRUNCATE, TXT_CLEAR_CONFIRM, dir, g_app.cache_dir,
                  L"HKCU\\...\\Run\\" RUN_VALUE);
     app_modal_begin();
-    int answer = MessageBoxW(g_app.tray_hwnd, text, L"YAGP", MB_OKCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND);
+    int answer = MessageBoxW(g_cli.tray_hwnd, text, L"YAGP", MB_OKCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND);
     app_modal_end();
     if (answer != IDOK) return;
     char u8[MAX_PATH * 4];
     log_info("deleting settings data: %s", applog_u8(dir, u8, sizeof(u8)));
-    KillTimer(g_app.tray_hwnd, TIMER_SAVE);
+    KillTimer(g_cli.tray_hwnd, TIMER_SAVE);
     g_app.cache_dir[0] = 0; /* Stop writing cache files for the rest of this run. */
     frame_cache_delete_all();
     LSTATUS run = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
     bool run_ok = run == ERROR_SUCCESS || run == ERROR_FILE_NOT_FOUND;
     bool config_ok = config_delete_all();
     if (config_ok) {
-        g_app.persist = false;
-        while (g_app.groups) group_destroy(g_app.groups);
+        g_cli.persist = false;
+        while (g_app.groups)
+            group_destroy(g_app.groups);
         for (Overlay *o = g_app.overlays; o; o = o->next) {
             if (o->leader) {
                 o->leader = NULL;
                 if (o->script_spec && *o->script_spec) overlay_set_script(o, o->script_spec);
             }
         }
-        g_app.next_uid = 1;
     }
     if (config_ok && run_ok) {
         log_info("settings data deleted: %s", applog_u8(dir, u8, sizeof(u8)));
@@ -1005,8 +916,7 @@ static void show_tray_menu(void)
             HMENU gs = CreatePopupMenu();
             if (!gs) continue;
             UINT base = TRAY_CMD_GROUP_BASE + gi * GROUP_MENU_SPAN;
-            AppendMenuW(gs, MF_STRING, base + GROUP_ACTION_HIDE,
-                        g->hidden ? TXT_MENU_GROUP_SHOW : TXT_MENU_GROUP_HIDE);
+            AppendMenuW(gs, MF_STRING, base + GROUP_ACTION_HIDE, g->hidden ? TXT_MENU_GROUP_SHOW : TXT_MENU_GROUP_HIDE);
             AppendMenuW(gs, MF_STRING, base + GROUP_ACTION_REMOVE, TXT_MENU_GROUP_REMOVE);
             wchar_t label[MAX_PATH + 32];
             _snwprintf_s(label, ARRAYSIZE(label), _TRUNCATE, L"%s (%d)", g->name, group_member_count(g));
@@ -1023,11 +933,16 @@ static void show_tray_menu(void)
         wchar_t label[MAX_PATH + 32];
         bool moving = o->script_spec && *o->script_spec;
         _snwprintf_s(label, ARRAYSIZE(label), _TRUNCATE, L"%s%s%s%s%s", overlay_name(o),
-                     o->hidden ? TXT_TAG_HIDDEN : L"",
-                     o->paused ? TXT_TAG_PAUSED : L"", moving ? TXT_TAG_MOVING : L"",
+                     o->hidden ? TXT_TAG_HIDDEN : L"", o->paused ? TXT_TAG_PAUSED : L"", moving ? TXT_TAG_MOVING : L"",
                      overlay_effective_clickthrough(o) ? TXT_TAG_CLICKTHROUGH : L"");
         AppendMenuW(menu, MF_POPUP, (UINT_PTR)sub, label);
-        if (o->paused) any_paused = true; else any_playing = true;
+        /* Still images cannot be paused; exclude them from pause/resume-all state. */
+        if (!o->still_image) {
+            if (o->paused)
+                any_paused = true;
+            else
+                any_playing = true;
+        }
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING | (any_playing ? 0 : MF_GRAYED), TRAY_CMD_PAUSE_ALL, TXT_MENU_PAUSE_ALL);
@@ -1035,8 +950,7 @@ static void show_tray_menu(void)
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING | (autostart_enabled() ? MF_CHECKED : 0), TRAY_CMD_AUTOSTART, TXT_MENU_AUTOSTART);
     AppLogState log = applog_state();
-    AppendMenuW(menu, MF_STRING, TRAY_CMD_LOG,
-                log == APPLOG_ON ? TXT_MENU_LOG_STOP : TXT_MENU_LOG_START);
+    AppendMenuW(menu, MF_STRING, TRAY_CMD_LOG, log == APPLOG_ON ? TXT_MENU_LOG_STOP : TXT_MENU_LOG_START);
     AppendMenuW(menu, MF_STRING, TRAY_CMD_CLEAR_CONFIG, TXT_MENU_CLEAR_CONFIG);
     AppendMenuW(menu, MF_STRING, TRAY_CMD_EXIT, TXT_MENU_EXIT);
 
@@ -1054,13 +968,13 @@ static void show_tray_menu(void)
         UINT target = rel / GROUP_MENU_SPAN;
         UINT action = rel % GROUP_MENU_SPAN;
         Group *g = g_app.groups;
-        for (UINT i = 0; g && i < target; ++i) g = g->next;
+        for (UINT i = 0; g && i < target; ++i)
+            g = g->next;
         if (!g) return;
         if (action == GROUP_ACTION_HIDE) {
             group_set_hidden(g, !g->hidden);
         } else if (action == GROUP_ACTION_REMOVE) {
-            if (MessageBoxW(g_app.tray_hwnd, TXT_GROUP_REMOVE_CONFIRM, L"YAGP",
-                            MB_YESNO | MB_ICONQUESTION) == IDYES) {
+            if (MessageBoxW(g_cli.tray_hwnd, TXT_GROUP_REMOVE_CONFIRM, L"YAGP", MB_YESNO | MB_ICONQUESTION) == IDYES) {
                 group_remove(g);
             }
         }
@@ -1070,7 +984,8 @@ static void show_tray_menu(void)
         UINT rel = cmd - TRAY_CMD_OVERLAY_BASE;
         UINT target = rel / OVERLAY_CMD_SPAN;
         Overlay *o = g_app.overlays;
-        for (UINT i = 0; o && i < target; ++i) o = o->next;
+        for (UINT i = 0; o && i < target; ++i)
+            o = o->next;
         if (o) overlay_command(o, rel % OVERLAY_CMD_SPAN);
         return;
     }
@@ -1095,8 +1010,10 @@ static void show_tray_menu(void)
         autostart_set(!autostart_enabled());
         break;
     case TRAY_CMD_LOG:
-        if (applog_state() == APPLOG_ON) applog_stop();
-        else app_pick_log_dir();
+        if (applog_state() == APPLOG_ON)
+            applog_stop();
+        else
+            app_pick_log_dir();
         break;
     case TRAY_CMD_CLEAR_CONFIG:
         clear_config();
@@ -1222,50 +1139,34 @@ static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_TIMER:
-        if (wp == TIMER_MODAL_TICK) app_tick();
-        else if (wp == TIMER_SAVE) save_now();
-        else if (wp == TIMER_DEVICE_RETRY) { recover_device(); app_reschedule(); }
+        if (wp == TIMER_MODAL_TICK)
+            yagp_update(engine);
+        else if (wp == TIMER_SAVE)
+            save_now();
         return 0;
     case WM_COPYDATA:
         /* Run the work after SendMessage returns so the sender is not blocked by dialogs. */
         {
             const COPYDATASTRUCT *src = (const COPYDATASTRUCT *)lp;
-            COPYDATASTRUCT *copy = (COPYDATASTRUCT *)malloc(sizeof(*copy) + src->cbData);
+            if (!src || src->cbData > 16u * 1024u * 1024u) return FALSE;
+            COPYDATASTRUCT *copy = (COPYDATASTRUCT *)malloc(sizeof(*copy) + (size_t)src->cbData);
             if (!copy) return FALSE;
             *copy = *src;
             copy->lpData = copy + 1;
             if (src->cbData) memcpy(copy->lpData, src->lpData, src->cbData);
-            PostMessageW(hwnd, WM_APP + 2, 0, (LPARAM)copy);
+            if (!PostMessageW(hwnd, WM_APP + 2, 0, (LPARAM)copy)) {
+                free(copy);
+                return FALSE;
+            }
         }
         return TRUE;
     case WM_APP + 2:
         handle_copydata((const COPYDATASTRUCT *)lp);
         free((void *)lp);
         return 0;
-    case WM_APP_CACHE_READY:
-        overlay_cache_ready((void *)lp);
-        app_reschedule();
-        return 0;
     case WM_APP_LOG_STOPPED:
         app_notify(TXT_LOG_STOPPED_TITLE, TXT_LOG_STOPPED_TEXT);
         log_info("logging stopped automatically");
-        return 0;
-    case WM_APP_CURSOR:
-        overlay_cursor_moved();
-        return 0;
-    case WM_APP_HOOK_INPUT:
-        overlay_hook_input();
-        return 0;
-    case WM_DISPLAYCHANGE:
-    case WM_DPICHANGED:
-    case WM_SETTINGCHANGE:
-        if (msg == WM_SETTINGCHANGE && wp != SPI_SETWORKAREA) break;
-        /* Monitors added/removed/rearranged or a taskbar moved: let scripts
-         * pull their GIF back into view. */
-        monitors_refresh();
-        log_info("display change (0x%04X): %d monitor(s)", (unsigned)msg, monitors_count());
-        for (Overlay *o = g_app.overlays; o; o = o->next) overlay_screens_changed(o);
-        app_reschedule();
         return 0;
     case WM_QUERYENDSESSION:
         save_now();
@@ -1277,7 +1178,7 @@ static LRESULT CALLBACK tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         PostQuitMessage(0);
         return 0;
     }
-    if (msg == g_app.msg_taskbar_created && msg != 0) {
+    if (msg == g_cli.msg_taskbar_created && msg != 0) {
         tray_add_icon(); /* Explorer restarted. */
         return 0;
     }
@@ -1290,21 +1191,51 @@ static bool create_tray_window(void)
     memset(&wc, 0, sizeof(wc));
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = tray_proc;
-    wc.hInstance = g_app.instance;
+    wc.hInstance = g_cli.instance;
     wc.lpszClassName = TRAY_CLASS;
     if (!RegisterClassExW(&wc)) return false;
     /* A real (hidden) top-level window rather than HWND_MESSAGE: it must be able
      * to take the foreground for TrackPopupMenu and receive TaskbarCreated. */
-    g_app.tray_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, TRAY_CLASS, L"YAGP", WS_POPUP,
-                                      0, 0, 0, 0, NULL, NULL, g_app.instance, NULL);
-    return g_app.tray_hwnd != NULL;
+    g_cli.tray_hwnd =
+        CreateWindowExW(WS_EX_TOOLWINDOW, TRAY_CLASS, L"YAGP", WS_POPUP, 0, 0, 0, 0, NULL, NULL, g_cli.instance, NULL);
+    return g_cli.tray_hwnd != NULL;
 }
 
 /* ---- entry point --------------------------------------------------------- */
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+static bool arm_frame_timer(HANDLE timer)
+{
+    int64_t earliest = app_deadline();
+    if (earliest == INT64_MAX) {
+        /* Nothing animating: the thread blocks until a message arrives. */
+        CancelWaitableTimer(timer);
+        return true;
+    }
+    int64_t wait = earliest - app_now();
+    if (wait < 0) wait = 0;
+    int64_t secs = wait / g_app.qpc_freq;
+    int64_t rem = wait % g_app.qpc_freq;
+    /* Cap relative wait (~10 years) so secs * 10^7 cannot overflow int64_t. */
+    if (secs > 315360000LL) {
+        secs = 315360000LL;
+        rem = 0;
+    }
+    int64_t due_100ns = secs * 10000000LL + (rem * 10000000LL) / g_app.qpc_freq;
+    LARGE_INTEGER due;
+    /* Negative = relative, in 100 ns units. -1 still fires immediately. */
+    due.QuadPart = -due_100ns - 1;
+    return SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE) != FALSE;
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmdline, int show)
 {
-    (void)prev; (void)cmdline; (void)show;
+    (void)prev;
+    (void)cmdline;
+    (void)show;
     int argc = 0;
     wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc >= 2 && wcscmp(argv[1], L"--pick") == 0) {
@@ -1314,18 +1245,31 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmdline, int show)
     }
 
     bool verbose = strip_verbose_flags(&argc, argv);
+    DWORD preview_ms = 0;
+    if (argv && argc >= 2 && wcscmp(argv[1], L"--preview-ms") == 0) {
+        wchar_t *end = NULL;
+        if (argc == 4 && argv[2][0] >= L'0' && argv[2][0] <= L'9') preview_ms = wcstoul(argv[2], &end, 10);
+        if (!preview_ms || preview_ms == INFINITE || !end || *end) {
+            LocalFree(argv);
+            return 2;
+        }
+    }
     applog_init();
     if (verbose) {
-        if (applog_attach_console()) log_info("verbose console output enabled");
-        else log_warn("--verbose: no terminal console available");
+        if (applog_attach_console())
+            log_info("verbose console output enabled");
+        else
+            log_warn("--verbose: no terminal console available");
     }
 
-    HANDLE mutex = CreateMutexW(NULL, FALSE, INSTANCE_MUTEX);
+    HANDLE mutex = preview_ms ? NULL : CreateMutexW(NULL, FALSE, INSTANCE_MUTEX);
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         int forwarded = argv ? forward_to_running_instance(argc, argv) : 0;
         if (verbose) {
-            if (forwarded > 0) log_info("forwarded %d path(s) to the running instance", forwarded);
-            else log_warn("no path was forwarded to the running instance");
+            if (forwarded > 0)
+                log_info("forwarded %d path(s) to the running instance", forwarded);
+            else
+                log_warn("no path was forwarded to the running instance");
         }
         applog_shutdown();
         LocalFree(argv);
@@ -1333,76 +1277,107 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmdline, int show)
         return 0;
     }
 
-    HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    LARGE_INTEGER freq;
-    QueryPerformanceFrequency(&freq);
-    g_app.instance = instance;
-    g_app.qpc_freq = freq.QuadPart;
-    g_app.persist = true;
-    log_info("YAGP starting: build %s %s", __DATE__, __TIME__);
-    {
-        wchar_t exe[MAX_PATH * 4];
-        DWORD n = GetModuleFileNameW(NULL, exe, ARRAYSIZE(exe));
-        if (n && n < ARRAYSIZE(exe)) {
-            char u8[MAX_PATH * 4];
-            log_info("executable: %s", applog_u8(exe, u8, sizeof(u8)));
-        }
-    }
-    if (!frame_cache_default_dir(g_app.cache_dir, MAX_PATH)) g_app.cache_dir[0] = 0;
-    {
-        char u8[MAX_PATH * 4];
-        log_info("cache directory: %s", applog_u8(g_app.cache_dir, u8, sizeof(u8)));
-    }
-    g_app.msg_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
-    g_app.frame_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    if (!g_app.frame_timer) g_app.frame_timer = CreateWaitableTimerW(NULL, FALSE, NULL); /* Pre-1803 */
-
+    g_cli.instance = instance;
     int exit_code = 1;
-    if (!g_app.frame_timer || !create_tray_window() || !overlay_register_class(instance)) {
-        log_error("window initialisation failed");
-        MessageBoxW(NULL, TXT_ERR_INIT_WINDOW, L"YAGP", MB_OK | MB_ICONERROR);
+    HANDLE frame_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!frame_timer) frame_timer = CreateWaitableTimerW(NULL, FALSE, NULL);
+    static const AppUI ui = {cli_changed, cli_removing, cli_modal_begin, cli_modal_end,
+                             cli_notify,  cli_error,    cli_context_menu};
+    YagpOptions options = {0};
+    options.read = cli_read_state;
+    options.write = cli_write_state;
+    if (yagp_create(&options, &engine) != YAGP_OK) {
+        if (!preview_ms) MessageBoxW(NULL, TXT_ERR_INIT_D3D, L"YAGP", MB_OK | MB_ICONERROR);
         goto done;
     }
-    applog_set_stop_callback(log_stopped_cb, NULL);
-    g_app.device = render_device_create();
-    if (!g_app.device) {
-        log_error("D3D11 initialisation failed");
-        MessageBoxW(NULL, TXT_ERR_INIT_D3D, L"YAGP", MB_OK | MB_ICONERROR);
-        goto done;
-    }
-    /* Let a second instance at a different integrity level forward files. */
-    ChangeWindowMessageFilterEx(g_app.tray_hwnd, WM_COPYDATA, MSGFLT_ALLOW, NULL);
-
-    monitors_refresh();
-    log_info("monitors: %d", monitors_count());
-    for (int i = 0; i < monitors_count(); ++i) {
-        const Monitor *m = monitors_get(i);
-        log_info("monitor %d: %dx%d at (%ld,%ld), work %dx%d at (%ld,%ld)%s", i,
-                 (int)(m->bounds.right - m->bounds.left), (int)(m->bounds.bottom - m->bounds.top),
-                 (long)m->bounds.left, (long)m->bounds.top,
-                 (int)(m->work.right - m->work.left), (int)(m->work.bottom - m->work.top),
-                 (long)m->work.left, (long)m->work.top, m->primary ? " (primary)" : "");
-    }
-    g_app.tray_icon = make_tray_icon();
-    tray_add_icon();
-    config_load(restore_overlay, restore_group, NULL);
-    finish_restore();
-    log_info("restored %d GIF(s) from config", s_restored);
-    overlay_refresh_hook(); /* Restored scripts' cursor / input subscriptions. */
-    for (int i = 1; argv && i < argc; ++i) {
+    if (preview_ms) {
+        /* Isolated preview: no tray, singleton, config, startup entry or disk cache. */
         wchar_t full[MAX_PATH * 4];
-        DWORD len = GetFullPathNameW(argv[i], ARRAYSIZE(full), full, NULL);
-        if (len && len < ARRAYSIZE(full)) add_overlay_from_path(full, NULL);
+        DWORD len = GetFullPathNameW(argv[3], ARRAYSIZE(full), full, NULL);
+        if (!len || len >= ARRAYSIZE(full)) goto done;
+        add_overlay_from_path(full, NULL);
+        if (!g_app.overlays) goto done;
+    } else {
+        g_app.ui = &ui;
+        g_cli.persist = true;
+        log_info("YAGP starting: build %s %s", __DATE__, __TIME__);
+        {
+            wchar_t exe[MAX_PATH * 4];
+            DWORD n = GetModuleFileNameW(NULL, exe, ARRAYSIZE(exe));
+            if (n && n < ARRAYSIZE(exe)) {
+                char u8[MAX_PATH * 4];
+                log_info("executable: %s", applog_u8(exe, u8, sizeof(u8)));
+            }
+        }
+        if (!frame_cache_default_dir(g_app.cache_dir, MAX_PATH)) g_app.cache_dir[0] = 0;
+        {
+            char u8[MAX_PATH * 4];
+            log_info("cache directory: %s", applog_u8(g_app.cache_dir, u8, sizeof(u8)));
+        }
+        g_cli.msg_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+        if (!create_tray_window()) {
+            log_error("window initialisation failed");
+            MessageBoxW(NULL, TXT_ERR_INIT_WINDOW, L"YAGP", MB_OK | MB_ICONERROR);
+            goto done;
+        }
+        applog_set_stop_callback(log_stopped_cb, NULL);
+        /* Let a second instance at a different integrity level forward files. */
+        ChangeWindowMessageFilterEx(g_cli.tray_hwnd, WM_COPYDATA, MSGFLT_ALLOW, NULL);
+
+        monitors_refresh();
+        log_info("monitors: %d", monitors_count());
+        for (int i = 0; i < monitors_count(); ++i) {
+            const Monitor *m = monitors_get(i);
+            log_info("monitor %d: %dx%d at (%ld,%ld), work %dx%d at (%ld,%ld)%s", i,
+                     (int)(m->bounds.right - m->bounds.left), (int)(m->bounds.bottom - m->bounds.top),
+                     (long)m->bounds.left, (long)m->bounds.top, (int)(m->work.right - m->work.left),
+                     (int)(m->work.bottom - m->work.top), (long)m->work.left, (long)m->work.top,
+                     m->primary ? " (primary)" : "");
+        }
+        g_cli.tray_icon = make_tray_icon();
+        tray_add_icon();
+        migrate_autostart();
+        config_load(restore_overlay, restore_group, NULL);
+        finish_restore();
+        log_info("restored %d GIF(s) from config", s_restored);
+        overlay_refresh_hook(); /* Restored scripts' cursor / input subscriptions. */
+        for (int i = 1; argv && i < argc; ++i) {
+            wchar_t full[MAX_PATH * 4];
+            DWORD len = GetFullPathNameW(argv[i], ARRAYSIZE(full), full, NULL);
+            if (len && len < ARRAYSIZE(full)) add_overlay_from_path(full, NULL);
+        }
     }
     app_changed();
 
+    ULONGLONG until = GetTickCount64() + preview_ms;
     for (;;) {
-        HANDLE waits[2] = {g_app.frame_timer, g_app.pick_process};
-        DWORD count = g_app.pick_process ? 2 : 1;
-        DWORD r = MsgWaitForMultipleObjectsEx(count, waits, INFINITE, QS_ALLINPUT,
-                                              MWMO_INPUTAVAILABLE);
-        if (r == WAIT_OBJECT_0) app_tick();
-        else if (count == 2 && r == WAIT_OBJECT_0 + 1) pick_close(); /* Helper exited. */
+        DWORD timeout = INFINITE;
+        if (preview_ms) {
+            ULONGLONG now = GetTickCount64();
+            if (now >= until) {
+                exit_code = 0;
+                for (Overlay *o = g_app.overlays; o; o = o->next)
+                    if (o->script_state == SCRIPT_FAILED || o->failed) exit_code = 1;
+                goto done;
+            }
+            timeout = (DWORD)(until - now);
+        }
+        HANDLE waits[3] = {yagp_wake_handle(engine)};
+        DWORD count = 1;
+        if (frame_timer && arm_frame_timer(frame_timer)) {
+            waits[count++] = frame_timer;
+        } else {
+            DWORD wait = yagp_next_timeout(engine);
+            if (wait < timeout) timeout = wait;
+        }
+        DWORD engine_handles = count;
+        if (g_cli.pick_process) waits[count++] = g_cli.pick_process;
+        DWORD r = MsgWaitForMultipleObjectsEx(count, waits, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (r == WAIT_FAILED) goto shutdown;
+        if (r == WAIT_TIMEOUT || r < WAIT_OBJECT_0 + engine_handles)
+            yagp_update(engine);
+        else if (count > engine_handles && r == WAIT_OBJECT_0 + engine_handles)
+            pick_close();
         MSG msg;
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
@@ -1415,22 +1390,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmdline, int show)
     }
 
 shutdown:
-    cursor_hook_shutdown();
-    if (g_app.pick_process) TerminateProcess(g_app.pick_process, 0);
+    if (preview_ms) goto done;
+    if (g_cli.pick_process) TerminateProcess(g_cli.pick_process, 0);
     pick_close();
     save_now();
-    g_app.shutting_down = true;
-    destroy_all_overlays();
     tray_remove_icon();
 done:
-    destroy_all_overlays();
-    render_device_destroy(g_app.device);
-    if (g_app.tray_hwnd && IsWindow(g_app.tray_hwnd)) DestroyWindow(g_app.tray_hwnd);
-    if (g_app.tray_icon) DestroyIcon(g_app.tray_icon);
-    if (g_app.frame_timer) CloseHandle(g_app.frame_timer);
+    if (frame_timer) CloseHandle(frame_timer);
+    if (engine) yagp_destroy(engine);
+    if (g_cli.tray_hwnd && IsWindow(g_cli.tray_hwnd)) DestroyWindow(g_cli.tray_hwnd);
+    if (g_cli.tray_icon) DestroyIcon(g_cli.tray_icon);
     log_info("YAGP exiting (code %d)", exit_code);
     applog_shutdown();
-    if (SUCCEEDED(com)) CoUninitialize();
     LocalFree(argv);
     if (mutex) CloseHandle(mutex);
     return exit_code;

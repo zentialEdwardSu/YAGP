@@ -15,6 +15,22 @@
       "displayName": "Visual Studio, x64, English UI",
       "binaryDir": "${sourceDir}/out-en",
       "cacheVariables": { "YAGP_LANG": "en" }
+    },
+    {
+      "name": "debug",
+      "inherits": "release",
+      "displayName": "Visual Studio, x64, Debug",
+      "binaryDir": "${sourceDir}/out"
+    },
+    {
+      "name": "ninja-tidy",
+      "displayName": "Ninja + MSVC (exports compile_commands.json for clang-tidy)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-tidy",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -22,13 +38,42 @@
       "name": "release",
       "configurePreset": "release",
       "configuration": "Release",
-      "targets": ["yagp", "script_test", "gif_dump", "log_test", "image_dump", "group_test", "compose_test", "config_test"]
+      "targets": ["yagp_cli", "libyagp", "libyagp_shared", "yagp_host", "test_embed_static", "test_embed_shared", "test_core", "test_script", "test_compose", "test_config", "test_group", "test_cli_menu", "test_resources", "test_applog", "gif_dump", "image_dump"]
     },
     {
       "name": "release-en",
       "configurePreset": "release-en",
       "configuration": "Release",
-      "targets": ["yagp", "script_test", "gif_dump", "log_test", "image_dump", "group_test", "compose_test", "config_test"]
+      "targets": ["yagp_cli", "libyagp", "libyagp_shared", "yagp_host", "test_embed_static", "test_embed_shared", "test_core", "test_script", "test_compose", "test_config", "test_group", "test_cli_menu", "test_resources", "test_applog", "gif_dump", "image_dump"]
+    },
+    {
+      "name": "debug",
+      "configurePreset": "debug",
+      "configuration": "Debug",
+      "targets": ["yagp_cli", "libyagp", "libyagp_shared", "yagp_host", "test_embed_static", "test_embed_shared", "test_core", "test_script", "test_compose", "test_config", "test_group", "test_cli_menu", "test_resources", "test_applog", "gif_dump", "image_dump"]
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "release",
+      "configurePreset": "release",
+      "configuration": "Release",
+      "filter": { "include": { "label": "^yagp$" } },
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "release-en",
+      "configurePreset": "release-en",
+      "configuration": "Release",
+      "filter": { "include": { "label": "^yagp$" } },
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "debug",
+      "configurePreset": "debug",
+      "configuration": "Debug",
+      "filter": { "include": { "label": "^yagp$" } },
+      "output": { "outputOnFailure": true }
     }
   ],
   "workflowPresets": [
@@ -36,7 +81,16 @@
       "name": "release",
       "steps": [
         { "type": "configure", "name": "release" },
-        { "type": "build", "name": "release" }
+        { "type": "build", "name": "release" },
+        { "type": "test", "name": "release" }
+      ]
+    },
+    {
+      "name": "release-en",
+      "steps": [
+        { "type": "configure", "name": "release-en" },
+        { "type": "build", "name": "release-en" },
+        { "type": "test", "name": "release-en" }
       ]
     }
   ]

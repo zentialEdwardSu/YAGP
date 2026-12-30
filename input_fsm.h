@@ -13,33 +13,43 @@
 enum {
     IFSM_EV_NONE = -1,
     /* Same order as ScriptEvent SEV_MOUSE_DOWN..SEV_DRAG_END. */
-    IFSM_DOWN = 0, IFSM_UP, IFSM_CLICK, IFSM_DOUBLE_CLICK, IFSM_ENTER, IFSM_LEAVE, IFSM_HOVER, IFSM_MOVE,
-    IFSM_WHEEL, IFSM_DRAG_START, IFSM_DRAG, IFSM_DRAG_END
+    IFSM_DOWN = 0,
+    IFSM_UP,
+    IFSM_CLICK,
+    IFSM_DOUBLE_CLICK,
+    IFSM_ENTER,
+    IFSM_LEAVE,
+    IFSM_HOVER,
+    IFSM_MOVE,
+    IFSM_WHEEL,
+    IFSM_DRAG_START,
+    IFSM_DRAG,
+    IFSM_DRAG_END
 };
 
 /* What the default behaviour should do after an event nobody handled. */
 enum {
     IFSM_ACT_NONE = 0,
-    IFSM_ACT_SYSTEM_DRAG,  /* Left drag_start unhandled: hand over to the system move loop. */
-    IFSM_ACT_MENU,         /* Right click unhandled: open the context menu. */
+    IFSM_ACT_SYSTEM_DRAG, /* Left drag_start unhandled: hand over to the system move loop. */
+    IFSM_ACT_MENU, /* Right click unhandled: open the context menu. */
 };
 
 typedef struct InputMetrics {
-    int drag_dx, drag_dy;         /* SM_CXDRAG / SM_CYDRAG */
-    int dbl_dx, dbl_dy;           /* SM_CXDOUBLECLK / SM_CYDOUBLECLK */
-    unsigned dbl_ms;              /* GetDoubleClickTime */
-    unsigned hover_ms;            /* SPI_GETMOUSEHOVERTIME */
+    int drag_dx, drag_dy; /* SM_CXDRAG / SM_CYDRAG */
+    int dbl_dx, dbl_dy; /* SM_CXDOUBLECLK / SM_CYDOUBLECLK */
+    unsigned dbl_ms; /* GetDoubleClickTime */
+    unsigned hover_ms; /* SPI_GETMOUSEHOVERTIME */
 } InputMetrics;
 
 typedef struct InputFsm {
     bool inside;
-    int button;                   /* Pressed button (1 left, 2 right, 3 middle), 0 = none. */
+    int button; /* Pressed button (1 left, 2 right, 3 middle), 0 = none. */
     int down_x, down_y;
-    bool dragging;                /* drag_start delivered for this press. */
-    bool script_drag;             /* ...and handled: drag / drag_end go to the script. */
+    bool dragging; /* drag_start delivered for this press. */
+    bool script_drag; /* ...and handled: drag / drag_end go to the script. */
     int last_x, last_y;
-    unsigned move_ms;             /* Last movement, for hover. */
-    bool hovered;                 /* hover delivered since the last movement / entry. */
+    unsigned move_ms; /* Last movement, for hover. */
+    bool hovered; /* hover delivered since the last movement / entry. */
     /* Double click: the previous click. */
     int click_button;
     int click_x, click_y;
@@ -51,8 +61,8 @@ typedef struct InputFsm {
 typedef struct InputOut {
     int ev[4];
     int n;
-    int button;                   /* For button events. */
-    int dx, dy;                   /* For drag. */
+    int button; /* For button events. */
+    int dx, dy; /* For drag. */
 } InputOut;
 
 void ifsm_reset(InputFsm *f);

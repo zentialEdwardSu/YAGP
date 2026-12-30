@@ -12,7 +12,7 @@
 
 1. 把 `main.gif` 和 `demo.lua` 一起绑定（右键 `main.gif` →“运动脚本”→“选择脚本文件…” → `demo.lua`）；
 2. 脚本会在约 6 秒内依次测试 walk/sit、帧事件、seek、变换、透明度和定时器，最后输出 `DONE`；
-3. 也可以直接 `yagp.exe example\legacy-demo\main.gif` 添加主图，再通过菜单绑定脚本。
+3. 也可以直接 `yagp_cli.exe example\legacy-demo\main.gif` 添加主图，再通过菜单绑定脚本。
 
 这个目录不是新特性 demo，保持为回归/手动检查用途。`demo.lua` 中的 `walk.gif`、`sit.gif` 相对路径依赖它们和 `main.gif` 在同一目录，所以请不要单独移动其中某个文件。
 
@@ -31,7 +31,7 @@ How to run:
    "Choose script file…" → `demo.lua`);
 2. The script walks through walk/sit, frame events, seeking, transforms, opacity
    and timers in about 6 seconds, then prints `DONE`;
-3. Alternatively run `yagp.exe example\legacy-demo\main.gif`, then bind the
+3. Alternatively run `yagp_cli.exe example\legacy-demo\main.gif`, then bind the
    script from the menu.
 
 This is not one of the new-feature demos; it remains a regression/manual-check

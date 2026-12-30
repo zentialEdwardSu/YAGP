@@ -59,7 +59,7 @@ yagp.on("clip_end", function(name)
   reacting = false
   dir = nil
   local x, y = yagp.cursor()
-  look(x, y)
+  if have_dirs and direction(x, y) then look(x, y) else yagp.play("main") end
 end)
 
 -- 拖动、缩放或更换 GIF 后，按当前鼠标位置重新转向。

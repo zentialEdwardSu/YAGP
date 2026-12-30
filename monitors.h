@@ -13,7 +13,7 @@
 
 typedef struct Monitor {
     RECT bounds;
-    RECT work;   /* bounds minus taskbar / docked app bars. */
+    RECT work; /* bounds minus taskbar / docked app bars. */
     UINT dpi;
     bool primary;
 } Monitor;
@@ -27,8 +27,8 @@ const Monitor *monitors_get(int i);
 int monitors_index_at(POINT p);
 /* Bounding box of every monitor. */
 RECT monitors_desktop(void);
-/* True if r lies inside the union of work areas: every corner and edge midpoint
- * is on some work area. Gaps between monitors of different sizes count as out. */
+/* True if r lies inside the union of work areas.
+ * Gaps between monitors of different sizes count as out. */
 bool monitors_rect_fits(const RECT *r);
 /* Tests: replace the snapshot (count is clamped to MONITORS_MAX). */
 void monitors_set_fake(const Monitor *list, int count);

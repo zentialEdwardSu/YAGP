@@ -10,24 +10,24 @@
  * test harness) supplies the window through ScriptHostOps, so this module has
  * no dependency on Overlay. Coordinates are physical pixels, window top-left. */
 typedef struct ScriptMouse {
-    int x, y;                  /* Physical pixels, virtual-desktop coordinates. */
-    bool left, right, middle;  /* Logical buttons (swap-buttons setting applied). */
+    int x, y; /* Physical pixels, virtual-desktop coordinates. */
+    bool left, right, middle; /* Logical buttons (swap-buttons setting applied). */
 } ScriptMouse;
 
 /* Another overlay as seen by a script: read-only, refreshed on every query. */
 typedef struct ScriptPeer {
-    int id;                 /* Unique and stable for this run (not persisted). */
-    double x, y;            /* Top-left, physical pixels. */
-    int w, h;               /* Size including scale. */
-    double vx, vy;          /* px/s over its last script tick; 0 without a script. */
-    double hx, hy;          /* Hitbox (visible area) top-left on the desktop. */
+    int id; /* Unique and stable for this run (not persisted). */
+    double x, y; /* Top-left, physical pixels. */
+    int w, h; /* Size including scale. */
+    double vx, vy; /* px/s over its last script tick; 0 without a script. */
+    double hx, hy; /* Hitbox (visible area) top-left on the desktop. */
     int hw, hh;
     bool scripted, paused;
-    bool still;             /* PNG/JPG/JPEG, no animation. */
-    bool follower;        /* Follower of another overlay. */
-    bool leader;            /* Has at least one follower. */
-    int leader_id;          /* 0 unless follower. */
-    const char *name;       /* UTF-8 media file name, owned by the host. */
+    bool still; /* PNG/JPG/JPEG, no animation. */
+    bool follower; /* Follower of another overlay. */
+    bool leader; /* Has at least one follower. */
+    int leader_id; /* 0 unless follower. */
+    const char *name; /* UTF-8 media file name, owned by the host. */
 } ScriptPeer;
 
 #define SCRIPT_MAX_PEERS 64
@@ -53,13 +53,35 @@ typedef struct ScriptHostOps {
 typedef enum ScriptEvent {
     /* Input on the overlay (routed: a handler returning true or setting
      * e.handled stops the default behaviour). */
-    SEV_MOUSE_DOWN, SEV_MOUSE_UP, SEV_CLICK, SEV_DOUBLE_CLICK,
-    SEV_MOUSE_ENTER, SEV_MOUSE_LEAVE, SEV_HOVER, SEV_MOUSE_MOVE, SEV_WHEEL,
-    SEV_DRAG_START, SEV_DRAG, SEV_DRAG_END,
+    SEV_MOUSE_DOWN,
+    SEV_MOUSE_UP,
+    SEV_CLICK,
+    SEV_DOUBLE_CLICK,
+    SEV_MOUSE_ENTER,
+    SEV_MOUSE_LEAVE,
+    SEV_HOVER,
+    SEV_MOUSE_MOVE,
+    SEV_WHEEL,
+    SEV_DRAG_START,
+    SEV_DRAG,
+    SEV_DRAG_END,
     /* Everything else. */
-    SEV_CURSOR, SEV_PEER_MOVED, SEV_PEER_ADDED, SEV_PEER_REMOVED,
-    SEV_COLLIDE, SEV_SEPARATE, SEV_MOVED, SEV_SCREENS_CHANGED,
-    SEV_FRAME, SEV_CLIP_END, SEV_TRANSFORM_END,
+    SEV_CURSOR,
+    SEV_PEER_MOVED,
+    SEV_PEER_ADDED,
+    SEV_PEER_REMOVED,
+    SEV_COLLIDE,
+    SEV_SEPARATE,
+    SEV_MOVED,
+    SEV_SCREENS_CHANGED,
+    SEV_FRAME,
+    SEV_CLIP_END,
+    SEV_TRANSFORM_END,
+    SEV_HOST,
+    SEV_WINDOWS_CHANGED,
+    SEV_MINUTE,
+    SEV_MEDIA_CHANGED,
+    SEV_AUDIO_PEAK,
     SEV_COUNT
 } ScriptEvent;
 #define SEV_BIT(e) (1u << (e))
@@ -68,34 +90,34 @@ typedef enum ScriptEvent {
 typedef enum ScriptButton { SBTN_NONE, SBTN_LEFT, SBTN_RIGHT, SBTN_MIDDLE } ScriptButton;
 
 typedef struct ScriptInput {
-    int button;            /* ScriptButton */
-    int x, y;              /* Cursor, desktop physical pixels. */
-    double gx, gy;         /* Same point in GIF pixels (transform, scale and flip undone). */
-    int dx, dy;            /* drag: movement since the previous drag event. */
-    double wheel;          /* wheel: notches, positive = away from the user. */
-    bool opaque;           /* The pixel under the cursor is not transparent. */
+    int button; /* ScriptButton */
+    int x, y; /* Cursor, desktop physical pixels. */
+    double gx, gy; /* Same point in GIF pixels (transform, scale and flip undone). */
+    int dx, dy; /* drag: movement since the previous drag event. */
+    double wheel; /* wheel: notches, positive = away from the user. */
+    bool opaque; /* The pixel under the cursor is not transparent. */
     bool shift, ctrl, alt;
-    bool passthrough;      /* Observed on a click-through overlay: cannot be handled. */
+    bool passthrough; /* Observed on a click-through overlay: cannot be handled. */
 } ScriptInput;
 
 /* ---- clips and playback (yagp.clip / play / seek ...) ---------------------- */
 #define SCRIPT_CLIP_NAME_MAX 32
 typedef struct ScriptClipInfo {
     int w, h;
-    int frames;              /* 0 until the frame index is ready. */
-    double duration;         /* Seconds per loop; 0 until ready. */
-    const uint32_t *delays;  /* frames entries (ms), owned by the host; NULL until ready. */
+    int frames; /* 0 until the frame index is ready. */
+    double duration; /* Seconds per loop; 0 until ready. */
+    const uint32_t *delays; /* frames entries (ms), owned by the host; NULL until ready. */
 } ScriptClipInfo;
 
 typedef enum ScriptAnchor { SANCHOR_BOTTOM, SANCHOR_CENTER, SANCHOR_TOP_LEFT } ScriptAnchor;
 
 typedef struct ScriptPlay {
-    int from, to;          /* 0-based frame range, to inclusive; -1 = clip start / end. */
-    int loops;             /* < 0 = forever, else plays this many times then holds the last frame. */
-    double speed;          /* 0.1 .. 10 */
-    int anchor;            /* ScriptAnchor, used when the size changes. */
-    bool sync;             /* Keep the playback position (as a fraction of the range). */
-    bool restart;          /* false: same clip already playing -> only update the options. */
+    int from, to; /* 0-based frame range, to inclusive; -1 = clip start / end. */
+    int loops; /* < 0 = forever, else plays this many times then holds the last frame. */
+    double speed; /* 0.1 .. 10 */
+    int anchor; /* ScriptAnchor, used when the size changes. */
+    bool sync; /* Keep the playback position (as a fraction of the range). */
+    bool restart; /* false: same clip already playing -> only update the options. */
 } ScriptPlay;
 
 /* Script transform, row-vector convention like D2D: a point (x, y) of the
@@ -115,13 +137,14 @@ typedef struct ScriptFollowerOps {
     bool (*is_static)(void *target);
 } ScriptFollowerOps;
 
+struct lua_State;
 typedef struct ScriptHostExtOps {
     /* Clips. Errors are UTF-8 messages for the script (returned as nil, err). */
     bool (*load_clip)(void *ctx, const char *name, const char *relpath, char *err, size_t cap);
     void (*unload_clip)(void *ctx, const char *name);
     bool (*clip_info)(void *ctx, const char *name, ScriptClipInfo *out);
     bool (*play)(void *ctx, const char *name, const ScriptPlay *p, char *err, size_t cap);
-    bool (*seek)(void *ctx, int frame);  /* 0-based, in the current clip. */
+    bool (*seek)(void *ctx, int frame); /* 0-based, in the current clip. */
     /* Current clip name (host-owned), 0-based frame, frame count (0 = unknown). */
     void (*get_frame)(void *ctx, const char **name, int *frame, int *frames);
     void (*set_speed)(void *ctx, double speed);
@@ -149,6 +172,7 @@ typedef struct ScriptHostExtOps {
     void (*set_hidden)(void *ctx, bool hidden);
     void (*set_paused)(void *ctx, bool paused);
     const ScriptFollowerOps *followers;
+    void (*extend)(struct lua_State *L, void *ctx);
 } ScriptHostExtOps;
 
 typedef struct Script Script;
@@ -161,8 +185,8 @@ typedef struct Script Script;
  * chunkname (UTF-8, e.g. "bounce.lua") prefixes error messages; name (UTF-8,
  * the GIF's file name) becomes yagp.name and prefixes print output; id becomes
  * yagp.id. On failure returns NULL and writes a message to err. */
-Script *script_create(const ScriptHostOps *ops, void *ctx, const char *chunk, size_t len,
-                      const char *chunkname, const char *name, int id, wchar_t *err, size_t err_cap);
+Script *script_create(const ScriptHostOps *ops, void *ctx, const char *chunk, size_t len, const char *chunkname,
+                      const char *name, int id, wchar_t *err, size_t err_cap);
 void script_destroy(Script *s);
 /* Handlers (update, on_moved, ...) are raw fields of the global table: a
  * metatable on _G (e.g. a strict-mode __index) is never consulted, so a
@@ -173,8 +197,7 @@ void script_destroy(Script *s);
  * behaviour). ext may be NULL: the corresponding yagp functions then exist but
  * do nothing or return nil. ext must outlive the script. */
 Script *script_create_ex(const ScriptHostOps *ops, const ScriptHostExtOps *ext, void *ctx, const char *chunk,
-                         size_t len, const char *chunkname, const char *name, int id, wchar_t *err,
-                         size_t err_cap);
+                         size_t len, const char *chunkname, const char *name, int id, wchar_t *err, size_t err_cap);
 
 /* SEV_BIT mask of events with at least one handler, including the legacy
  * globals (on_moved, on_collide, ...). Cached; refreshed after every call. */
@@ -190,6 +213,7 @@ bool script_peer_event(Script *s, ScriptEvent ev, const ScriptPeer *p, wchar_t *
 bool script_clip_event(Script *s, ScriptEvent ev, const char *clip, int frame, wchar_t *err, size_t err_cap);
 /* moved / screens_changed / transform_end: calls yagp.on handlers and the
  * legacy global (on_moved, on_screens_changed). */
+bool script_host_event(Script *s, const char *name, const char *data, wchar_t *err, size_t cap);
 bool script_plain_event(Script *s, ScriptEvent ev, wchar_t *err, size_t err_cap);
 
 /* Timers (yagp.after / every). Seconds on the ext->now clock; < 0 = none. */

@@ -1,3 +1,6 @@
+/* Per-clip media lifecycle and background frame-cache worker.
+ * Each overlay holds one active clip (decoded at scaled canvas size) and zero
+ * or more parked clips (kept at 1x1 to save memory while preserving handles). */
 #include "clip.h"
 #include "app.h"
 #include "applog.h"
@@ -40,9 +43,10 @@ void clip_canvas_size(const GifStream *g, int pct, int *w, int *h)
  * written. */
 
 typedef struct CacheJob {
-    struct CacheJob *next;    /* Worker queue. */
-    volatile LONG cancelled;  /* Superseded or clip gone: skip the build. */
+    struct CacheJob *next; /* Worker queue. */
+    volatile LONG cancelled; /* Superseded or clip gone: skip the build. */
     wchar_t *path;
+    Asset *asset;
     ClipKey key;
     int width, height;
     wchar_t dir[MAX_PATH];
@@ -54,14 +58,23 @@ static SRWLOCK s_job_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE s_job_ready = CONDITION_VARIABLE_INIT;
 static CacheJob *s_job_head, *s_job_tail;
 static HANDLE s_worker;
+static bool s_stopping;
+static CacheJob *s_finished;
 
 void clip_job_done(void *job)
 {
     CacheJob *j = (CacheJob *)job;
     if (!j) return;
     frame_cache_free(&j->cache);
+    asset_release(j->asset);
     free(j->path);
     free(j);
+}
+
+static bool job_cancelled(void *user)
+{
+    CacheJob *job = user;
+    return InterlockedCompareExchange(&job->cancelled, 0, 0) != 0;
 }
 
 static DWORD WINAPI cache_worker(void *arg)
@@ -71,18 +84,58 @@ static DWORD WINAPI cache_worker(void *arg)
     SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
     for (;;) {
         AcquireSRWLockExclusive(&s_job_lock);
-        while (!s_job_head) SleepConditionVariableSRW(&s_job_ready, &s_job_lock, INFINITE, 0);
+        while (!s_job_head && !s_stopping)
+            SleepConditionVariableSRW(&s_job_ready, &s_job_lock, INFINITE, 0);
+        if (s_stopping) {
+            ReleaseSRWLockExclusive(&s_job_lock);
+            return 0;
+        }
         CacheJob *j = s_job_head;
         s_job_head = j->next;
         if (!s_job_head) s_job_tail = NULL;
         ReleaseSRWLockExclusive(&s_job_lock);
-        if (!j->cancelled) {
-            j->ok = frame_cache_get(j->path, j->key.enabled, j->key.rgb, j->key.tolerance,
-                                    j->width, j->height, j->dir, &j->cache);
-        }
-        /* From here the UI thread owns the job (clip_cache_ready). */
-        if (!PostMessageW(g_app.tray_hwnd, WM_APP_CACHE_READY, 0, (LPARAM)j)) clip_job_done(j);
+        FrameCacheCancel cancel = {job_cancelled, j};
+        j->ok = frame_cache_get(j->path, j->asset, j->key.enabled, j->key.rgb, j->key.tolerance, j->width, j->height,
+                                j->dir, &j->cache, &cancel);
+        /* The completion list owns j until the UI thread adopts it. A lost
+         * window message must never leave a dangling Clip.job. */
+        AcquireSRWLockExclusive(&s_job_lock);
+        j->next = s_finished;
+        s_finished = j;
+        ReleaseSRWLockExclusive(&s_job_lock);
+        SetEvent(g_app.wakeup);
     }
+}
+
+void *clip_take_finished(void)
+{
+    AcquireSRWLockExclusive(&s_job_lock);
+    CacheJob *job = s_finished;
+    if (job) s_finished = job->next;
+    ReleaseSRWLockExclusive(&s_job_lock);
+    return job;
+}
+
+/* All clips have been closed. No new submissions can race teardown. */
+void clip_shutdown(void)
+{
+    if (!s_worker) return;
+    AcquireSRWLockExclusive(&s_job_lock);
+    s_stopping = true;
+    ReleaseSRWLockExclusive(&s_job_lock);
+    WakeConditionVariable(&s_job_ready);
+    WaitForSingleObject(s_worker, INFINITE);
+    CloseHandle(s_worker);
+    s_worker = NULL;
+    s_stopping = false;
+    while (s_job_head) {
+        CacheJob *next = s_job_head->next;
+        clip_job_done(s_job_head);
+        s_job_head = next;
+    }
+    s_job_tail = NULL;
+    while (s_finished)
+        clip_job_done(clip_take_finished());
 }
 
 static bool submit_job(CacheJob *j)
@@ -95,8 +148,10 @@ static bool submit_job(CacheJob *j)
         }
     }
     AcquireSRWLockExclusive(&s_job_lock);
-    if (s_job_tail) s_job_tail->next = j;
-    else s_job_head = j;
+    if (s_job_tail)
+        s_job_tail->next = j;
+    else
+        s_job_head = j;
     s_job_tail = j;
     ReleaseSRWLockExclusive(&s_job_lock);
     WakeConditionVariable(&s_job_ready);
@@ -126,12 +181,14 @@ static void adopt(Clip *c, FrameCache *fc)
 {
     uint32_t *delays = (uint32_t *)malloc((size_t)fc->frame_count * sizeof(uint32_t));
     if (!delays) return; /* Keep playing without the cache. */
-    for (int i = 0; i < fc->frame_count; ++i) delays[i] = fc->frames[i].delay_ms;
+    for (int i = 0; i < fc->frame_count; ++i)
+        delays[i] = fc->frames[i].delay_ms;
     c->dirty = fc->dirty; /* Ownership moves to the clip. */
     c->frames = fc->frames;
     c->delays = delays;
     c->frame_count = fc->frame_count;
-    for (int i = 0; i < 4; ++i) c->opaque[i] = fc->opaque[i];
+    for (int i = 0; i < 4; ++i)
+        c->opaque[i] = fc->opaque[i];
     fc->dirty = NULL;
     fc->frames = NULL;
 }
@@ -142,7 +199,7 @@ static void load_cache(Clip *c, const ClipKey *k)
     FrameCache fc;
     drop_cache(c);
     cancel_job(c);
-    if (frame_cache_load(c->path, k->enabled, k->rgb, k->tolerance, c->gif->width, c->gif->height,
+    if (frame_cache_load(c->path, c->asset, k->enabled, k->rgb, k->tolerance, c->gif->width, c->gif->height,
                          g_app.cache_dir, &fc)) {
         adopt(c, &fc);
         frame_cache_free(&fc);
@@ -152,6 +209,7 @@ static void load_cache(Clip *c, const ClipKey *k)
     }
     CacheJob *j = (CacheJob *)calloc(1, sizeof(CacheJob));
     if (j) {
+        j->asset = asset_retain(c->asset);
         j->path = dup_wcs(c->path);
         j->key = *k;
         j->width = c->gif->width;
@@ -166,8 +224,8 @@ static void load_cache(Clip *c, const ClipKey *k)
         clip_job_done(j);
     }
     /* No worker thread: build here. */
-    if (frame_cache_get(c->path, k->enabled, k->rgb, k->tolerance, c->gif->width, c->gif->height,
-                        g_app.cache_dir, &fc)) {
+    if (frame_cache_get(c->path, c->asset, k->enabled, k->rgb, k->tolerance, c->gif->width, c->gif->height,
+                        g_app.cache_dir, &fc, NULL)) {
         adopt(c, &fc);
         frame_cache_free(&fc);
         char u8[MAX_PATH * 4];
@@ -186,8 +244,7 @@ bool clip_cache_ready(Clip *c, void *job)
     char u8[MAX_PATH * 4];
     if (j->ok && j->cache.width == c->gif->width && j->cache.height == c->gif->height) {
         adopt(c, &j->cache);
-        log_debug("cache ready: %s (%d frame(s))", applog_u8(j->path, u8, sizeof(u8)),
-                  j->cache.frame_count);
+        log_debug("cache ready: %s (%d frame(s))", applog_u8(j->path, u8, sizeof(u8)), j->cache.frame_count);
     } else {
         log_warn("cache build failed: %s", applog_u8(j->path, u8, sizeof(u8)));
     }
@@ -201,13 +258,15 @@ static bool restart_at(Clip *c, int w, int h)
     return gif_stream_restart(c->gif) == 0 && gif_stream_next(c->gif) == 1;
 }
 
-bool clip_open(Clip *c, const char *name, const wchar_t *path, const ClipKey *key, int pct, bool parked)
+bool clip_open(Clip *c, const char *name, const wchar_t *path, Asset *asset, const ClipKey *key, int pct, bool parked)
 {
     memset(c, 0, sizeof(*c));
     strncpy_s(c->name, sizeof(c->name), name, _TRUNCATE);
     c->path = dup_wcs(path);
     c->gif = (GifStream *)malloc(sizeof(GifStream));
-    if (!c->path || !c->gif || gif_stream_open(c->gif, path) != 0) {
+    c->asset = asset_retain(asset);
+    if (!c->path || !c->gif ||
+        (asset ? gif_stream_open_memory(c->gif, asset->bytes, asset->size) : gif_stream_open(c->gif, path)) != 0) {
         free(c->gif);
         c->gif = NULL;
         clip_close(c);
@@ -239,6 +298,7 @@ void clip_close(Clip *c)
         gif_stream_close(c->gif);
         free(c->gif);
     }
+    asset_release(c->asset);
     free(c->path);
     memset(c, 0, sizeof(*c));
 }

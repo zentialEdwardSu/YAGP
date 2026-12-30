@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint (format, i18n, python)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang-format and ruff
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-format
+          python3 -m pip install --upgrade pip ruff
+
+      - name: Run repository linters
+        run: python3 tools/lint.py --check
+
+  build-and-test:
+    name: Build & Test (${{ matrix.name }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Release (zh_CN)
+            preset: release
+            config: Release
+          - name: Release (en)
+            preset: release-en
+            config: Release
+          - name: Debug (zh_CN)
+            preset: debug
+            config: Debug
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python and Pillow
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip pillow
+
+      - name: Cache FetchContent downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            out/_deps
+            out-en/_deps
+          key: deps-${{ runner.os }}-${{ matrix.preset }}-${{ hashFiles('CMakeLists.txt', 'cmake/patch_lstrlib.cmake') }}
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }} -DYAGP_WARNINGS_AS_ERRORS=ON
+
+      - name: Build all targets
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Run CTest suite
+        run: ctest --preset ${{ matrix.preset }} --output-on-failure
+
+  static-analysis:
+    name: Static Analysis (clang-tidy)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache FetchContent downloads
+        uses: actions/cache@v4
+        with:
+          path: build-tidy/_deps
+          key: deps-tidy-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'cmake/patch_lstrlib.cmake') }}
+
+      - name: Configure Ninja with compile_commands.json
+        run: cmake --preset ninja-tidy
+
+      - name: Build generated Lua header/source
+        run: cmake --build build-tidy --target lua
+
+      - name: Run clang-tidy
+        run: python tools/lint.py --check --clang-tidy build-tidy

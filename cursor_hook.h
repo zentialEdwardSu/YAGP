@@ -25,18 +25,22 @@
 #define CURSOR_HOOK_MAX_WATCH 64
 
 typedef struct HookWatch {
-    int id;                   /* Overlay id. */
-    RECT box;                 /* Hitbox on the desktop. */
+    int id; /* Overlay id. */
+    RECT box; /* Hitbox on the desktop. */
 } HookWatch;
 
 typedef enum HookKind { HOOK_MOVE, HOOK_DOWN, HOOK_UP, HOOK_WHEEL } HookKind;
 typedef struct HookEvent {
-    int kind;                 /* HookKind */
-    int button;               /* 1 left, 2 right, 3 middle (logical, swap applied by the OS). */
+    int kind; /* HookKind */
+    int button; /* 1 left, 2 right, 3 middle (logical, swap applied by the OS). */
     int x, y;
-    int wheel;                /* WHEEL_DELTA units. */
-    DWORD time;               /* Event time (ms, GetTickCount clock). */
+    int wheel; /* WHEEL_DELTA units. */
+    DWORD time; /* Event time (ms, GetTickCount clock). */
 } HookEvent;
+
+#ifdef YAGP_RESOURCE_TEST
+void cursor_test_input(UINT message, LONG x, LONG y);
+#endif
 
 /* Starts / stops the hook thread. want_cursor: post WM_APP_CURSOR on moves. */
 void cursor_hook_configure(HWND notify, bool want_cursor, const HookWatch *watch, int n);
